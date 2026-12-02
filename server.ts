@@ -1,17 +1,11 @@
 import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
-import { initDatabase } from './src/server/db.ts';
-import { apiRouter } from './src/server/routes.ts';
+import { createApiApp } from './src/server/app.ts';
 
 async function startServer() {
-  initDatabase();
-
-  const app = express();
-  const PORT = 3000;
-
-  app.use(express.json({ limit: '5mb' }));
-  app.use('/api', apiRouter);
+  const app = createApiApp({ mountRoot: false });
+  const PORT = Number(process.env.PORT) || 3000;
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

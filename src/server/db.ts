@@ -15,7 +15,12 @@ import {
   type TitleBlockData,
 } from '../cad/types.ts';
 
-const DB_PATH = process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), 'escapecad.db');
+const isServerlessRuntime = Boolean(
+  process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT,
+);
+const DB_PATH =
+  process.env.SQLITE_DB_PATH ||
+  (isServerlessRuntime ? '/tmp/escapecad.db' : path.resolve(process.cwd(), 'escapecad.db'));
 
 export const db = new DatabaseSync(DB_PATH);
 

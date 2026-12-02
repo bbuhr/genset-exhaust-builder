@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import express from 'express';
-import { initDatabase } from './db.ts';
-import { apiRouter } from './routes.ts';
+import { createApiApp } from './app.ts';
 
-initDatabase();
-const app = express();
-app.use(express.json());
-app.use('/api', apiRouter);
+const app = createApiApp({ mountRoot: false });
 
 test('API: Dashboard, CRUD Projetos, Duplicação, Cálculo Geométrico e Exportações DXF/PDF/XLSX/DWG', async () => {
   const server = app.listen(0);
   const addr = server.address();
   assert.ok(addr && typeof addr === 'object');
   const base = `http://127.0.0.1:${addr.port}/api`;
+  const netlifyBase = `http://127.0.0.1:${addr.port}/.netlify/functions/api`;
 
   try {
     const dashRes = await fetch(`${base}/dashboard`);
@@ -98,6 +94,17 @@ test('API: Dashboard, CRUD Projetos, Duplicação, Cálculo Geométrico e Export
     const dwgJson = (await dwgRes.json()) as { available: boolean; dxfFallbackAvailable: boolean };
     assert.equal(dwgJson.available, false);
     assert.equal(dwgJson.dxfFallbackAvailable, true);
+
+    // CORS preflight & prefixo Netlify Functions
+    const preflightRes = await fetch(`${netlifyBase}/health`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://usuario.github.io' },
+    });
+    assert.equal(preflightRes.status, 204);
+    assert.equal(preflightRes.headers.get('access-control-allow-origin'), '*');
+
+    const netlifyHealth = await fetch(`${netlifyBase}/health`);
+    assert.equal(netlifyHealth.status, 200);
   } finally {
     server.close();
   }
