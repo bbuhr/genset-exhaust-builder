@@ -1,0 +1,6 @@
+{
+  "name": "Gerador CAD de Tubulações de Escapamento",
+  "description": "Sistema CAD paramétrico determinístico para geração de desenhos técnicos, cotagem automática, pranchas, lista de materiais e exportação DXF/PDF/XLSX de tubulações de escapamento para grupos geradores.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
