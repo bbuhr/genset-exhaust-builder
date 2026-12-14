@@ -1,0 +1,37 @@
+{
+  "name": "@genset/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./src/app.ts",
+      "default": "./src/app.ts"
+    }
+  },
+  "dependencies": {
+    "@genset/cad-core": "*",
+    "@genset/contracts": "*",
+    "@supabase/supabase-js": "^2.120.0",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "jspdf": "^4.2.1",
+    "serverless-http": "^4.0.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc -b tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --external:@supabase/supabase-js --external:dotenv --external:express --external:jspdf --external:serverless-http --external:xlsx --external:node:*",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "test": "tsx --test src/database/errors.test.ts src/database/migrations.test.ts src/repositories/repositories.test.ts src/services/services.test.ts src/routes.test.ts src/integration/supabase.integration.test.ts",
+    "migrate:dry-run": "tsx src/scripts/migrate-sqlite-to-supabase.ts --dry-run",
+    "migrate:sqlite-to-supabase": "tsx src/scripts/migrate-sqlite-to-supabase.ts",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  }
+}

@@ -1,25 +1,39 @@
 {
-  "name": "react-example",
+  "name": "genset-exhaust-builder",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
-    "build": "vite build",
-    "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "dev:web": "npm --workspace=@genset/web run dev",
+    "dev:api": "npm --workspace=@genset/api run dev",
+    "start": "tsx server.ts",
+    "build": "npm run build:contracts && npm run build:cad && npm run build:web && npm run build:api",
+    "build:contracts": "npm --workspace=@genset/contracts run build",
+    "build:cad": "npm --workspace=@genset/cad-core run build",
+    "build:web": "npm --workspace=@genset/web run build",
+    "build:api": "npm --workspace=@genset/api run build",
+    "typecheck": "npm --workspace=@genset/contracts run typecheck && npm --workspace=@genset/cad-core run typecheck && npm --workspace=@genset/api run typecheck && npm --workspace=@genset/web run typecheck && tsc -p tsconfig.json --noEmit",
+    "lint": "npm run typecheck",
+    "test": "npm run test:contracts && npm run test:cad && npm run test:api",
+    "test:contracts": "npm --workspace=@genset/contracts run test",
+    "test:cad": "npm --workspace=@genset/cad-core run test",
+    "test:api": "npm --workspace=@genset/api run test",
+    "preview": "npm --workspace=@genset/web run preview",
+    "clean": "rm -rf dist apps/*/dist packages/*/dist tsconfig.tsbuildinfo apps/*/tsconfig.tsbuildinfo packages/*/tsconfig.tsbuildinfo"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
+    "@genset/api": "*",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "jspdf": "^4.2.1",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "serverless-http": "^4.0.0",
@@ -27,14 +41,13 @@
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

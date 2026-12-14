@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "declaration": true,
+    "declarationMap": true,
+    "rootDir": ".",
+    "outDir": "dist",
+    "lib": ["ES2022"],
+    "types": ["node"]
+  },
+  "references": [
+    { "path": "../../packages/contracts" },
+    { "path": "../../packages/cad-core" }
+  ],
+  "include": ["src/**/*.ts", "netlify/**/*.ts"],
+  "exclude": ["dist", "src/**/*.test.ts", "src/test-helpers/**"]
+}

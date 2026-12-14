@@ -1,6 +1,6 @@
 [build]
-  functions = "netlify/functions"
-  publish = "dist"
+  functions = "apps/api/netlify/functions"
+  publish = "apps/web/dist"
   command = "npm run build"
 
 [functions]
