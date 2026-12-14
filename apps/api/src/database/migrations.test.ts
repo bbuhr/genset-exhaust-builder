@@ -861,3 +861,188 @@ test('005_verify_rls_and_structure.sql garante distinção de erros, isolamento 
   assert.match(verifySql, /Prancha referencia peça inexistente ou pertencente a outro projeto/);
   assert.match(verifySql, /cleanup_deleted_part_from_sheets/);
 });
+
+test('005_verify_rls_and_structure.sql executa has_schema_privilege e has_table_privilege de anon ANTES de SET LOCAL ROLE anon', () => {
+  const verifyRaw = readSqlRaw(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const section9 = extractSectionBlock(verifyRaw, '-- 9.', '-- 10.');
+
+  const schemaPrivIdx = section9.search(/has_schema_privilege\(\s*'anon'/i);
+  const tablePrivIdx = section9.search(/has_table_privilege\(\s*'anon'/i);
+  const setRoleAnonIdx = section9.search(/SET\s+LOCAL\s+ROLE\s+anon/i);
+
+  assert.ok(schemaPrivIdx >= 0, 'has_schema_privilege(anon) ausente na Seção 9');
+  assert.ok(tablePrivIdx >= 0, 'has_table_privilege(anon) ausente na Seção 9');
+  assert.ok(setRoleAnonIdx >= 0, 'SET LOCAL ROLE anon ausente na Seção 9');
+
+  assert.ok(
+    schemaPrivIdx < setRoleAnonIdx,
+    'has_schema_privilege(anon) deve ocorrer antes de SET LOCAL ROLE anon',
+  );
+  assert.ok(
+    tablePrivIdx < setRoleAnonIdx,
+    'has_table_privilege(anon) deve ocorrer antes de SET LOCAL ROLE anon',
+  );
+
+  // Nenhum has_table_privilege / has_schema_privilege pode aparecer enquanto ROLE anon estiver ativo
+  const afterSetRoleAnon = section9.slice(setRoleAnonIdx);
+  const resetAfterAnonIdx = afterSetRoleAnon.search(/RESET\s+ROLE;/i);
+  assert.ok(resetAfterAnonIdx > 0, 'RESET ROLE obrigatório após SET LOCAL ROLE anon');
+  const duringAnonRole = afterSetRoleAnon.slice(0, resetAfterAnonIdx);
+  assert.doesNotMatch(duringAnonRole, /\bhas_table_privilege\b/i);
+  assert.doesNotMatch(duringAnonRole, /\bhas_schema_privilege\b/i);
+
+  // Garante captura 42501 permission denied e RESET ROLE no bloco principal e na exceção
+  assert.match(afterSetRoleAnon, /WHEN\s+insufficient_privilege\s+THEN/i);
+  assert.match(afterSetRoleAnon, /v_sqlstate\s*=\s*'42501'/);
+  const resetMatches = afterSetRoleAnon.match(/RESET\s+ROLE;/gi) ?? [];
+  assert.ok(resetMatches.length >= 2, 'RESET ROLE deve estar garantido no fluxo normal e em EXCEPTION');
+});
+
+test('005_verify_rls_and_structure.sql usa transação única com pg_temp.verify_results, único SELECT final consolidado e ROLLBACK garantido', () => {
+  const verifySql = readSqlWithoutComments(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+
+  assert.match(verifySql, /^\s*BEGIN;/);
+  assert.match(verifySql, /CREATE\s+TEMP\s+TABLE\s+pg_temp\.verify_results\s*\(/i);
+  assert.match(verifySql, /ROLLBACK;\s*$/i);
+  assert.doesNotMatch(verifySql, /\bCOMMIT\b/i);
+
+  // Não deve depender de RAISE NOTICE / RAISE EXCEPTION para emitir resultados
+  assert.doesNotMatch(verifySql, /\bRAISE\s+NOTICE\b/i);
+  assert.doesNotMatch(verifySql, /\bRAISE\s+EXCEPTION\b/i);
+
+  // Remove blocos DO $$ ... $$; para validar exatamente as 4 instruções de nível superior:
+  // BEGIN; -> CREATE TEMP TABLE pg_temp.verify_results (...); -> único SELECT consolidado; -> ROLLBACK;
+  const outsideDoBlocks = verifySql.replace(/DO\s+\$\$[\s\S]*?\$\$;/gi, '');
+  const topLevelStatements = outsideDoBlocks
+    .split(';')
+    .map((stmt) => stmt.trim())
+    .filter((stmt) => stmt.length > 0);
+
+  assert.equal(
+    topLevelStatements.length,
+    4,
+    `Esperadas exatamente 4 instruções top-level fora dos blocos DO, encontradas ${topLevelStatements.length}`,
+  );
+  assert.match(topLevelStatements[0], /^BEGIN$/i);
+  assert.match(topLevelStatements[1], /^CREATE\s+TEMP\s+TABLE\s+pg_temp\.verify_results\b/i);
+  assert.match(topLevelStatements[2], /^WITH\s+summary\s+AS\b[\s\S]*\bSELECT\b/i);
+  assert.match(topLevelStatements[3], /^ROLLBACK$/i);
+
+  const finalReport = topLevelStatements[2];
+
+  for (const col of [
+    'section',
+    'test_name',
+    'status',
+    'details',
+    'expected',
+    'error_code',
+    'total_checks',
+    'approved_count',
+    'failed_count',
+    'pending_count',
+    'overall_verdict',
+  ]) {
+    assert.match(finalReport, new RegExp(`\\b${col}\\b`), `Coluna obrigatória ausente no SELECT final: ${col}`);
+  }
+
+  assert.match(finalReport, /'APROVADO'/);
+  assert.match(finalReport, /'REPROVADO'/);
+  assert.match(finalReport, /'PENDENTE'/);
+});
+
+test('005_verify_rls_and_structure.sql trata auth.users indisponível como PENDENTE e limpa papel/JWT', () => {
+  const verifyRaw = readSqlRaw(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const section10 = extractSectionBlock(verifyRaw, '-- 10.', '-- 11.');
+
+  assert.match(section10, /INSERT\s+INTO\s+auth\.users/i);
+  assert.match(section10, /v_users_ready\s*:=\s*FALSE/i);
+  assert.match(section10, /IF\s+NOT\s+v_users_ready\s+THEN[\s\S]*?'PENDENTE'/i);
+  assert.match(section10, /set_config\('request\.jwt\.claims',\s*'',\s*true\)/i);
+  assert.match(section10, /RESET\s+ROLE;/i);
+});
+
+test('005_verify_rls_and_structure.sql valida contagens dos 25 registros, propriedade NULL e integridade referencial sem reivindicar snapshot pré-005', () => {
+  const verifyRaw = readSqlRaw(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const verifySql = readSqlWithoutComments(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const section8 = extractSectionBlock(verifyRaw, '-- 8.', '-- 9.');
+
+  assert.doesNotMatch(section8, /Preservação\s+integral/i);
+  assert.match(section8, /sem\s+snapshot\s+pré-005/i);
+  assert.match(section8, /não\s+valida\s+conteúdo\s+pré-005/i);
+
+  assert.match(section8, /v_projects_total\s*=\s*1\s+AND\s+v_projects_null\s*=\s*1/);
+  assert.match(section8, /v_parts_total\s*=\s*6/);
+  assert.match(section8, /v_sheets_total\s*=\s*1/);
+  assert.match(section8, /v_bom_total\s*=\s*5/);
+  assert.match(section8, /v_presets_total\s*=\s*3\s+AND\s+v_presets_null\s*=\s*3/);
+  assert.match(section8, /v_mat_total\s*=\s*5\s+AND\s+v_mat_null\s*=\s*5/);
+  assert.match(section8, /v_tpl_total\s*=\s*3\s+AND\s+v_tpl_null\s*=\s*3/);
+  assert.match(section8, /v_settings_total\s*=\s*1\s+AND\s+v_settings_null\s*=\s*1/);
+  assert.match(section8, /v_grand_total\s*=\s*25/);
+
+  assert.match(section8, /v_orphan_parts\s*=\s*0/);
+  assert.match(section8, /v_orphan_sheets\s*=\s*0/);
+  assert.match(section8, /v_invalid_sheet_refs\s*=\s*0/);
+  assert.match(section8, /v_orphan_bom\s*=\s*0/);
+
+  // Remove literais string SQL ('...') antes de validar ausência de comandos DDL/destrutivos
+  const sqlWithoutStrings = verifySql.replace(/'(?:[^']|'')*'/g, "''");
+  assert.doesNotMatch(sqlWithoutStrings, /\bTRUNCATE\b/i);
+  assert.doesNotMatch(sqlWithoutStrings, /\bDROP\s+(?:TABLE|POLICY|FUNCTION|TRIGGER|INDEX|CONSTRAINT)\b/i);
+  assert.doesNotMatch(sqlWithoutStrings, /\bALTER\s+(?:TABLE|DEFAULT\s+PRIVILEGES|FUNCTION)\b/i);
+  assert.doesNotMatch(sqlWithoutStrings, /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:POLICY|FUNCTION|TRIGGER|INDEX|TABLE\s+public\.)/i);
+  assert.doesNotMatch(sqlWithoutStrings, /\b(?:GRANT|REVOKE)\b/i);
+});
+
+test('005_verify_rls_and_structure.sql evita avanço de sequências de produção via IDs explícitos e OVERRIDING SYSTEM VALUE sem setval()', () => {
+  const verifyRaw = readSqlRaw(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const verifySql = readSqlWithoutComments(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const section10 = extractSectionBlock(verifyRaw, '-- 10.', '-- 11.');
+
+  // Documentação explícita da estratégia e ausência total de setval()/nextval() no SQL executável
+  assert.match(verifyRaw, /GENERATED BY DEFAULT AS IDENTITY/);
+  assert.match(verifyRaw, /OVERRIDING SYSTEM VALUE/);
+  assert.match(verifyRaw, /10\.G/);
+  assert.doesNotMatch(verifySql, /\bsetval\s*\(/i);
+  assert.doesNotMatch(verifySql, /\bnextval\s*\(/i);
+
+  // Nenhuma seção fora da 10 pode inserir em tabelas public.*
+  const beforeSection10 = verifySql.slice(0, verifySql.search(/v_seq_before\s+JSONB/));
+  assert.doesNotMatch(beforeSection10, /INSERT\s+INTO\s+public\./i);
+
+  // Todo INSERT INTO public.<tabela> na Seção 10 deve informar `id` explicitamente e usar OVERRIDING SYSTEM VALUE
+  const publicInserts = [
+    ...section10.matchAll(
+      /INSERT\s+INTO\s+public\.([a-z_]+)\s*\(([^)]+)\)\s*(OVERRIDING\s+SYSTEM\s+VALUE)?/gi,
+    ),
+  ];
+
+  assert.ok(
+    publicInserts.length >= 20,
+    `Esperados >= 20 INSERTs em public.* na Seção 10, encontrados ${publicInserts.length}`,
+  );
+
+  for (const match of publicInserts) {
+    const [, tableName, rawColumns, overridingClause] = match;
+    const columns = rawColumns.split(',').map((c) => c.trim().toLowerCase());
+    assert.equal(
+      columns[0],
+      'id',
+      `INSERT INTO public.${tableName} deve passar id explicitamente como primeira coluna`,
+    );
+    assert.ok(
+      Boolean(overridingClause),
+      `INSERT INTO public.${tableName} deve usar OVERRIDING SYSTEM VALUE`,
+    );
+  }
+
+  // Auditoria 10.G compara last_value e is_called antes e depois da Seção 10
+  assert.match(section10, /SELECT\s+last_value,\s*is_called\s+FROM\s+public\.%I/i);
+  assert.match(section10, /v_seq_before\s*:=\s*v_seq_before\s*\|\|\s*jsonb_build_object/i);
+  assert.match(section10, /v_seq_after\s*:=\s*v_seq_after\s*\|\|\s*jsonb_build_object/i);
+  assert.match(section10, /10\.G Preservação das sequências de produção \(zero nextval consumido\)/);
+  assert.match(section10, /v_seq_diffs\s+IS\s+NULL\s+AND\s+v_seq_before\s*=\s*v_seq_after/i);
+});
+
+
