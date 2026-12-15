@@ -923,13 +923,23 @@ test('API CORS: política restritiva (origem autorizada, não autorizada, ausên
   }
 });
 
-test('API /health: verifica disponibilidade sem consultar app_settings e retorna errorCode controlado somente em falha sem vazar credenciais', async () => {
+test('API /health: identifica failedCheck (rest vs auth) em falhas de autenticação e conexão sem vazar credenciais', async () => {
   const prevUrl = process.env.SUPABASE_URL;
   const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const prevAnon = process.env.SUPABASE_ANON_KEY;
   const prevPub = process.env.SUPABASE_PUBLISHABLE_KEY;
 
-  let mode: 'ok' | 'rest_down' | 'rest_401' | 'auth_401' | 'bad_html' = 'ok';
+  let mode:
+    | 'ok'
+    | 'rest_down'
+    | 'rest_401'
+    | 'rest_403'
+    | 'auth_401'
+    | 'auth_403'
+    | 'auth_down'
+    | 'auth_html'
+    | 'auth_socket_drop'
+    | 'bad_html' = 'ok';
   const probedPaths: string[] = [];
 
   const mockSupabaseServer = http.createServer((req, res) => {
@@ -937,8 +947,8 @@ test('API /health: verifica disponibilidade sem consultar app_settings e retorna
     probedPaths.push(reqUrl);
 
     if (reqUrl === '/rest/v1/' || reqUrl === '/rest/v1') {
-      if (mode === 'rest_401') {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
+      if (mode === 'rest_401' || mode === 'rest_403') {
+        res.writeHead(mode === 'rest_403' ? 403 : 401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ message: 'Invalid anon key sb_secret_leak' }));
         return;
       }
@@ -958,9 +968,23 @@ test('API /health: verifica disponibilidade sem consultar app_settings e retorna
     }
 
     if (reqUrl === '/auth/v1/settings') {
-      if (mode === 'auth_401' || req.headers.apikey !== 'valid-service-role-key') {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
+      if (mode === 'auth_socket_drop') {
+        req.socket.destroy();
+        return;
+      }
+      if (mode === 'auth_401' || mode === 'auth_403' || req.headers.apikey !== 'valid-service-role-key') {
+        res.writeHead(mode === 'auth_403' ? 403 : 401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ message: 'Invalid API key' }));
+        return;
+      }
+      if (mode === 'auth_down') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Auth service unavailable' }));
+        return;
+      }
+      if (mode === 'auth_html') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html>auth proxy error</html>');
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -991,12 +1015,14 @@ test('API /health: verifica disponibilidade sem consultar app_settings e retorna
     assert.ok(!rawText.includes('Bearer'));
     assert.ok(!rawText.includes('Invalid API key'));
     assert.ok(!rawText.includes('Database unavailable'));
+    assert.ok(!rawText.includes('Auth service unavailable'));
     assert.ok(!rawText.includes('SELECT'));
     assert.ok(!rawText.includes('Error:'));
+    assert.ok(!rawText.includes('apikey'));
   };
 
   try {
-    // 1. Configuração ausente -> CONFIG_MISSING
+    // 1. Configuração ausente -> CONFIG_MISSING sem failedCheck
     delete process.env.SUPABASE_URL;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     delete process.env.SUPABASE_ANON_KEY;
@@ -1007,12 +1033,14 @@ test('API /health: verifica disponibilidade sem consultar app_settings e retorna
     assert.equal(missingRes.status, 200);
     const missingText = await missingRes.text();
     assertNoSensitiveLeak(missingText);
-    assert.deepEqual(JSON.parse(missingText), {
+    const missingBody = JSON.parse(missingText) as { database: Record<string, unknown> };
+    assert.deepEqual(missingBody, {
       status: 'ok',
       database: { provider: 'supabase', configured: false, connected: false, errorCode: 'CONFIG_MISSING' },
     });
+    assert.equal('failedCheck' in missingBody.database, false);
 
-    // 2. SUPABASE_URL inválida mesmo com todas as variáveis preenchidas -> CONFIG_MISSING
+    // 2. SUPABASE_URL inválida mesmo com variáveis preenchidas -> CONFIG_MISSING sem failedCheck
     process.env.SUPABASE_URL = 'not-a-valid-url';
     process.env.SUPABASE_ANON_KEY = 'valid-anon-key';
     process.env.SUPABASE_SERVICE_ROLE_KEY = 'valid-service-role-key';
@@ -1022,12 +1050,14 @@ test('API /health: verifica disponibilidade sem consultar app_settings e retorna
     assert.equal(invalidUrlRes.status, 200);
     const invalidUrlText = await invalidUrlRes.text();
     assertNoSensitiveLeak(invalidUrlText);
-    assert.deepEqual(JSON.parse(invalidUrlText), {
+    const invalidUrlBody = JSON.parse(invalidUrlText) as { database: Record<string, unknown> };
+    assert.deepEqual(invalidUrlBody, {
       status: 'ok',
       database: { provider: 'supabase', configured: true, connected: false, errorCode: 'CONFIG_MISSING' },
     });
+    assert.equal('failedCheck' in invalidUrlBody.database, false);
 
-    // 3. Conexão bem-sucedida -> sem errorCode e sem consultar tabelas de domínio
+    // 3. Ambas as verificações funcionando -> sem errorCode e sem failedCheck
     process.env.SUPABASE_URL = `http://127.0.0.1:${sbAddr.port}`;
     resetSupabaseClient();
 
@@ -1040,49 +1070,84 @@ test('API /health: verifica disponibilidade sem consultar app_settings e retorna
       database: { provider: 'supabase', configured: true, connected: true },
     });
     assert.equal('errorCode' in okBody.database, false);
+    assert.equal('failedCheck' in okBody.database, false);
     assert.ok(!probedPaths.some((p) => p.includes('app_settings')));
 
-    // 4. Erro AUTH_INVALID (falha 401 no REST com anonKey e falha 401 no Auth com service_role)
-    mode = 'rest_401';
-    const restAuthFailRes = await fetch(`${base}/health`);
-    assert.equal(restAuthFailRes.status, 200);
-    const restAuthFailText = await restAuthFailRes.text();
-    assertNoSensitiveLeak(restAuthFailText);
-    assert.deepEqual(JSON.parse(restAuthFailText), {
-      status: 'ok',
-      database: { provider: 'supabase', configured: true, connected: false, errorCode: 'AUTH_INVALID' },
-    });
+    // 4. Falha de autenticação na REST (401 e 403) -> AUTH_INVALID + failedCheck="rest"
+    for (const restMode of ['rest_401', 'rest_403'] as const) {
+      mode = restMode;
+      const res = await fetch(`${base}/health`);
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assertNoSensitiveLeak(text);
+      assert.deepEqual(JSON.parse(text), {
+        status: 'ok',
+        database: {
+          provider: 'supabase',
+          configured: true,
+          connected: false,
+          errorCode: 'AUTH_INVALID',
+          failedCheck: 'rest',
+        },
+      });
+    }
 
-    mode = 'auth_401';
-    const authFailRes = await fetch(`${base}/health`);
-    assert.equal(authFailRes.status, 200);
-    const authFailText = await authFailRes.text();
-    assertNoSensitiveLeak(authFailText);
-    assert.deepEqual(JSON.parse(authFailText), {
-      status: 'ok',
-      database: { provider: 'supabase', configured: true, connected: false, errorCode: 'AUTH_INVALID' },
-    });
+    // 5. Falha de autenticação no Auth (401 e 403) -> AUTH_INVALID + failedCheck="auth"
+    for (const authMode of ['auth_401', 'auth_403'] as const) {
+      mode = authMode;
+      const res = await fetch(`${base}/health`);
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assertNoSensitiveLeak(text);
+      assert.deepEqual(JSON.parse(text), {
+        status: 'ok',
+        database: {
+          provider: 'supabase',
+          configured: true,
+          connected: false,
+          errorCode: 'AUTH_INVALID',
+          failedCheck: 'auth',
+        },
+      });
+    }
 
-    // 5. Erro CONNECTION_ERROR (REST 503, HTML inesperado e porta fechada / rede inacessível)
-    mode = 'rest_down';
-    const downRes = await fetch(`${base}/health`);
-    assert.equal(downRes.status, 200);
-    const downText = await downRes.text();
-    assertNoSensitiveLeak(downText);
-    assert.deepEqual(JSON.parse(downText), {
-      status: 'ok',
-      database: { provider: 'supabase', configured: true, connected: false, errorCode: 'CONNECTION_ERROR' },
-    });
+    // 6. Falha de conexão Auth (503, HTML inesperado e erro de rede/socket) -> CONNECTION_ERROR + failedCheck="auth"
+    for (const authConnMode of ['auth_down', 'auth_html', 'auth_socket_drop'] as const) {
+      mode = authConnMode;
+      const res = await fetch(`${base}/health`);
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assertNoSensitiveLeak(text);
+      assert.deepEqual(JSON.parse(text), {
+        status: 'ok',
+        database: {
+          provider: 'supabase',
+          configured: true,
+          connected: false,
+          errorCode: 'CONNECTION_ERROR',
+          failedCheck: 'auth',
+        },
+      });
+    }
 
-    mode = 'bad_html';
-    const htmlFailRes = await fetch(`${base}/health`);
-    assert.equal(htmlFailRes.status, 200);
-    const htmlFailText = await htmlFailRes.text();
-    assertNoSensitiveLeak(htmlFailText);
-    assert.deepEqual(JSON.parse(htmlFailText), {
-      status: 'ok',
-      database: { provider: 'supabase', configured: true, connected: false, errorCode: 'CONNECTION_ERROR' },
-    });
+    // 7. Falha de conexão REST (503, HTML inesperado e porta fechada / rede inacessível) -> CONNECTION_ERROR + failedCheck="rest"
+    for (const restConnMode of ['rest_down', 'bad_html'] as const) {
+      mode = restConnMode;
+      const res = await fetch(`${base}/health`);
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assertNoSensitiveLeak(text);
+      assert.deepEqual(JSON.parse(text), {
+        status: 'ok',
+        database: {
+          provider: 'supabase',
+          configured: true,
+          connected: false,
+          errorCode: 'CONNECTION_ERROR',
+          failedCheck: 'rest',
+        },
+      });
+    }
 
     await new Promise<void>((resolve) => mockSupabaseServer.close(() => resolve()));
     const netFailRes = await fetch(`${base}/health`);
@@ -1091,7 +1156,13 @@ test('API /health: verifica disponibilidade sem consultar app_settings e retorna
     assertNoSensitiveLeak(netFailText);
     assert.deepEqual(JSON.parse(netFailText), {
       status: 'ok',
-      database: { provider: 'supabase', configured: true, connected: false, errorCode: 'CONNECTION_ERROR' },
+      database: {
+        provider: 'supabase',
+        configured: true,
+        connected: false,
+        errorCode: 'CONNECTION_ERROR',
+        failedCheck: 'rest',
+      },
     });
   } finally {
     apiServer.close();
@@ -1110,13 +1181,14 @@ test('API /health: verifica disponibilidade sem consultar app_settings e retorna
   }
 });
 
-test('API /health: omite errorCode quando connected=true e sanitiza códigos não controlados em falha', async () => {
+test('API /health: omite errorCode e failedCheck quando connected=true e sanitiza valores não controlados em falha', async () => {
   const connectedWithExtraApp = createApiApp({
     mountRoot: false,
     healthCheck: async () => ({
       configured: true,
       connected: true,
       errorCode: 'SHOULD_NEVER_APPEAR',
+      failedCheck: 'auth',
     }),
   });
   const s1 = connectedWithExtraApp.listen(0);
@@ -1129,6 +1201,7 @@ test('API /health: omite errorCode quando connected=true e sanitiza códigos nã
       configured: true,
       connected: false,
       errorCode: 'https://secret.supabase.co eyJhbGciOiJIUzI1NiJ9',
+      failedCheck: 'unexpected_stage_with_secret_key',
     }),
   });
   const s2 = rawLeakApp.listen(0);
@@ -1144,13 +1217,16 @@ test('API /health: omite errorCode quando connected=true e sanitiza códigos nã
       database: { provider: 'supabase', configured: true, connected: true },
     });
     assert.equal('errorCode' in b1.database, false);
+    assert.equal('failedCheck' in b1.database, false);
 
     const r2 = await fetch(`http://127.0.0.1:${a2.port}/api/health`);
     assert.equal(r2.status, 200);
     const t2 = await r2.text();
     assert.ok(!t2.includes('secret.supabase.co'));
     assert.ok(!t2.includes('eyJ'));
-    assert.deepEqual(JSON.parse(t2), {
+    assert.ok(!t2.includes('unexpected_stage'));
+    const b2 = JSON.parse(t2) as { database: Record<string, unknown> };
+    assert.deepEqual(b2, {
       status: 'ok',
       database: {
         provider: 'supabase',
@@ -1159,6 +1235,7 @@ test('API /health: omite errorCode quando connected=true e sanitiza códigos nã
         errorCode: 'CONNECTION_ERROR',
       },
     });
+    assert.equal('failedCheck' in b2.database, false);
   } finally {
     s1.close();
     s2.close();

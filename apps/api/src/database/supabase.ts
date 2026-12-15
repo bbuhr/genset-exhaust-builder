@@ -212,11 +212,16 @@ export function resetSupabaseClient(): void {
   cachedAdminConfigKey = '';
 }
 
-export async function checkSupabaseHealth(): Promise<{
+export type HealthCheckStage = 'rest' | 'auth';
+
+export interface SupabaseHealthStatus {
   configured: boolean;
   connected: boolean;
   errorCode?: string;
-}> {
+  failedCheck?: HealthCheckStage;
+}
+
+export async function checkSupabaseHealth(): Promise<SupabaseHealthStatus> {
   const status = getSupabaseAuthRuntimeStatus();
   if (!status.configured) {
     return { configured: false, connected: false, errorCode: 'CONFIG_MISSING' };
@@ -236,91 +241,112 @@ export async function checkSupabaseHealth(): Promise<{
     };
   }
 
+  let restRes: Response;
   try {
-    const restRes = await fetch(`${url}/rest/v1/`, {
+    restRes = await fetch(`${url}/rest/v1/`, {
       method: 'GET',
       headers: {
         apikey: anonKey,
       },
       signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
     });
-    const restContentType = restRes.headers.get('content-type') ?? undefined;
-
-    if (restRes.status === 401 || restRes.status === 403) {
-      return {
-        configured: true,
-        connected: false,
-        errorCode: 'AUTH_INVALID',
-      };
-    }
-
-    if (!restRes.ok) {
-      const mapped = mapSupabaseError({
-        status: restRes.status,
-        message: `Supabase REST health HTTP ${restRes.status}`,
-      });
-      return {
-        configured: true,
-        connected: false,
-        errorCode: mapped.code,
-      };
-    }
-
-    if (restContentType && !restContentType.toLowerCase().includes('json')) {
-      return {
-        configured: true,
-        connected: false,
-        errorCode: 'CONNECTION_ERROR',
-      };
-    }
-
-    const authRes = await fetch(`${url}/auth/v1/settings`, {
-      method: 'GET',
-      headers: {
-        apikey: serviceRoleKey,
-      },
-      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-    });
-    const authContentType = authRes.headers.get('content-type') ?? undefined;
-
-    if (authRes.status === 401 || authRes.status === 403) {
-      return {
-        configured: true,
-        connected: false,
-        errorCode: 'AUTH_INVALID',
-      };
-    }
-
-    if (!authRes.ok) {
-      const mapped = mapSupabaseError({
-        status: authRes.status,
-        message: `Supabase Auth health HTTP ${authRes.status}`,
-      });
-      return {
-        configured: true,
-        connected: false,
-        errorCode: mapped.code,
-      };
-    }
-
-    if (authContentType && !authContentType.toLowerCase().includes('json')) {
-      return {
-        configured: true,
-        connected: false,
-        errorCode: 'CONNECTION_ERROR',
-      };
-    }
-
-    return {
-      configured: true,
-      connected: true,
-    };
   } catch (err) {
     const mapped = mapSupabaseError(err);
     return {
       configured: true,
       connected: false,
       errorCode: mapped.code,
+      failedCheck: 'rest',
     };
   }
+
+  const restContentType = restRes.headers.get('content-type') ?? undefined;
+
+  if (restRes.status === 401 || restRes.status === 403) {
+    return {
+      configured: true,
+      connected: false,
+      errorCode: 'AUTH_INVALID',
+      failedCheck: 'rest',
+    };
+  }
+
+  if (!restRes.ok) {
+    const mapped = mapSupabaseError({
+      status: restRes.status,
+      message: `Supabase REST health HTTP ${restRes.status}`,
+    });
+    return {
+      configured: true,
+      connected: false,
+      errorCode: mapped.code,
+      failedCheck: 'rest',
+    };
+  }
+
+  if (restContentType && !restContentType.toLowerCase().includes('json')) {
+    return {
+      configured: true,
+      connected: false,
+      errorCode: 'CONNECTION_ERROR',
+      failedCheck: 'rest',
+    };
+  }
+
+  let authRes: Response;
+  try {
+    authRes = await fetch(`${url}/auth/v1/settings`, {
+      method: 'GET',
+      headers: {
+        apikey: serviceRoleKey,
+      },
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const mapped = mapSupabaseError(err);
+    return {
+      configured: true,
+      connected: false,
+      errorCode: mapped.code,
+      failedCheck: 'auth',
+    };
+  }
+
+  const authContentType = authRes.headers.get('content-type') ?? undefined;
+
+  if (authRes.status === 401 || authRes.status === 403) {
+    return {
+      configured: true,
+      connected: false,
+      errorCode: 'AUTH_INVALID',
+      failedCheck: 'auth',
+    };
+  }
+
+  if (!authRes.ok) {
+    const mapped = mapSupabaseError({
+      status: authRes.status,
+      message: `Supabase Auth health HTTP ${authRes.status}`,
+    });
+    return {
+      configured: true,
+      connected: false,
+      errorCode: mapped.code,
+      failedCheck: 'auth',
+    };
+  }
+
+  if (authContentType && !authContentType.toLowerCase().includes('json')) {
+    return {
+      configured: true,
+      connected: false,
+      errorCode: 'CONNECTION_ERROR',
+      failedCheck: 'auth',
+    };
+  }
+
+  return {
+    configured: true,
+    connected: true,
+  };
 }

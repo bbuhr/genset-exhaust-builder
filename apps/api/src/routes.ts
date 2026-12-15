@@ -11,7 +11,11 @@ import {
   sanitizeTechnicalMessage,
   type PersistenceErrorCode,
 } from './database/errors.ts';
-import { checkSupabaseHealth, createSupabaseUserClient } from './database/supabase.ts';
+import {
+  checkSupabaseHealth,
+  createSupabaseUserClient,
+  type HealthCheckStage,
+} from './database/supabase.ts';
 import {
   createAuthMiddleware,
   getRequestAuth,
@@ -28,6 +32,7 @@ export interface ApiRouterOptions {
     configured: boolean;
     connected: boolean;
     errorCode?: string;
+    failedCheck?: string;
   }>;
 }
 
@@ -77,6 +82,19 @@ function resolveControlledHealthErrorCode(dbHealth: {
   return dbHealth.configured ? 'CONNECTION_ERROR' : 'CONFIG_MISSING';
 }
 
+function resolveControlledHealthFailedCheck(dbHealth: {
+  connected: boolean;
+  failedCheck?: string;
+}): HealthCheckStage | undefined {
+  if (dbHealth.connected) {
+    return undefined;
+  }
+  if (dbHealth.failedCheck === 'rest' || dbHealth.failedCheck === 'auth') {
+    return dbHealth.failedCheck;
+  }
+  return undefined;
+}
+
 function createDefaultRequestServices(auth: RequestAuthContext): ServicesBundle {
   const userClient = createSupabaseUserClient(auth.accessToken);
   const repos = createRepositories(() => userClient, { userId: auth.user.id });
@@ -109,6 +127,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     asyncHandler(async (_req, res) => {
       const dbHealth = await healthCheck();
       const errorCode = resolveControlledHealthErrorCode(dbHealth);
+      const failedCheck = resolveControlledHealthFailedCheck(dbHealth);
       res.json({
         status: 'ok',
         database: {
@@ -116,6 +135,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
           configured: dbHealth.configured,
           connected: dbHealth.connected,
           ...(errorCode ? { errorCode } : {}),
+          ...(failedCheck ? { failedCheck } : {}),
         },
       });
     }),
