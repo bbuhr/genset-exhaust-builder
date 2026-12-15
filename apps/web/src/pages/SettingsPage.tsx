@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Save, Upload } from 'lucide-react';
 import { api } from '../api/client.ts';
 import type { AppSettings, CADLayerName, SheetFormat } from '@genset/contracts';
@@ -13,6 +13,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onUpdated 
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

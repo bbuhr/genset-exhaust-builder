@@ -86,7 +86,7 @@ function normalizePolicyExpression(expr: string | null): string | null {
     return '';
   }
 
-  const normalized = tokens
+  const expr1 = tokens
     .map((tok) => {
       if (/^'\{\}'\s*::\s*text\[\]$/i.test(tok)) {
         return "'{}'";
@@ -115,6 +115,24 @@ function normalizePolicyExpression(expr: string | null): string | null {
         'jsonb_array_elements($1) $2',
       );
       return unquoted;
+    })
+    .join('');
+
+  const pass2Regex = /'(?:[^']|'')*'|"(?:[^"]|"")*"|[^'"]+|'|"/g;
+  const pass2Tokens = expr1.match(pass2Regex);
+  if (!pass2Tokens) {
+    return '';
+  }
+
+  const normalized = pass2Tokens
+    .map((tok) => {
+      if (tok.startsWith("'") || tok.startsWith('"')) {
+        return tok;
+      }
+      return tok.replace(
+        /(^|[^a-z0-9_)])\(([0-9]+)\)\s*::\s*(?:bigint|numeric)(?![a-z0-9_\[.])/g,
+        '$1$2',
+      );
     })
     .join('');
 
@@ -575,7 +593,8 @@ test('Auditoria RLS: diferenças irrelevantes de espaçamento, formatação, sch
         .replace(/'array'/g, "'array'::text")
         .replace(/'number'/g, "'number'::text")
         .replace(/'\{\}'/g, "'{}'::text[]")
-        .replace(/\b9223372036854775807\b/g, "'9223372036854775807'::bigint")
+        .replace(/>=\s*1\b/g, '>= (1)::numeric')
+        .replace(/\b9223372036854775807\b/g, "('9223372036854775807'::bigint)::numeric")
         .replace(/\bAND\b/g, '\n  AND\t')
         .replace(/\(\s*/g, '(   ');
     };
@@ -594,6 +613,71 @@ test('Auditoria RLS: diferenças irrelevantes de espaçamento, formatação, sch
   assert.equal(audit.divergentCount, 0);
   assert.equal(audit.verdict, 'APROVADO');
   assert.ok(audit.rows.every((row) => row.auditStatus === 'OK'));
+});
+
+test('Auditoria RLS: aprova exatamente a saída real de pg_policies para sheets_insert_own e sheets_update_own e rejeita divergências semânticas em WITH CHECK', () => {
+  const verifyRaw = readSqlRaw(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const expectedPolicies = extractExpectedPoliciesFromSection(
+    extractSectionBlock(verifyRaw, '-- 3b.', '-- 3c.'),
+  );
+
+  const realSupabaseSheetsWithCheck =
+    "((EXISTS ( SELECT 1\n   FROM projects p\n  WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = ( SELECT auth.uid() AS uid))))) AND (jsonb_typeof(part_ids_json) = 'array'::text) AND (NOT (EXISTS ( SELECT 1\n   FROM jsonb_array_elements(sheets.part_ids_json) elem(val)\n  WHERE\n        CASE\n            WHEN ((jsonb_typeof(elem.val) = 'number'::text) AND (((elem.val #>> '{}'::text[]))::numeric = trunc(((elem.val #>> '{}'::text[]))::numeric)) AND (((elem.val #>> '{}'::text[]))::numeric >= (1)::numeric) AND (((elem.val #>> '{}'::text[]))::numeric <= ('9223372036854775807'::bigint)::numeric)) THEN (NOT (EXISTS ( SELECT 1\n               FROM (parts pt\n                 JOIN projects p ON ((p.id = pt.project_id)))\n              WHERE ((pt.id = ((elem.val #>> '{}'::text[]))::bigint) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = ( SELECT auth.uid() AS uid))))))\n            ELSE true\n        END))))";
+
+  // Positivo: a string exata retornada por pg_policies no Supabase deve ser aceita sem divergência
+  const withRealSheets = expectedPolicies.map((p) => {
+    if (p.policyname === 'sheets_insert_own') {
+      return { ...p, withCheck: realSupabaseSheetsWithCheck };
+    }
+    if (p.policyname === 'sheets_update_own') {
+      return {
+        ...p,
+        qual: '(EXISTS ( SELECT 1\n   FROM projects p\n  WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = ( SELECT auth.uid() AS uid)))))',
+        withCheck: realSupabaseSheetsWithCheck,
+      };
+    }
+    return p;
+  });
+
+  const positiveAudit = auditRlsPolicies(expectedPolicies, withRealSheets);
+  assert.equal(positiveAudit.verdict, 'APROVADO');
+  assert.equal(positiveAudit.okCount, 32);
+  assert.equal(positiveAudit.divergentCount, 0);
+
+  // Negativos: mutações semânticas em sheets_insert_own / sheets_update_own continuam reprovando
+  const semanticMutations: Array<[string, string]> = [
+    ['alteração de constante numérica (>= 2)', realSupabaseSheetsWithCheck.replace('(1)::numeric', '(2)::numeric')],
+    ['alteração de constante para string literal', realSupabaseSheetsWithCheck.replace('(1)::numeric', "'1'")],
+    ['troca de ::bigint por ::numeric no id da peça', realSupabaseSheetsWithCheck.replace(')::bigint)', ')::numeric)')],
+    ['remoção de p.user_id IS NOT NULL', realSupabaseSheetsWithCheck.replace('(p.user_id IS NOT NULL) AND ', '')],
+    ['troca de AND por OR antes de jsonb_typeof', realSupabaseSheetsWithCheck.replace('AND (jsonb_typeof', 'OR (jsonb_typeof')],
+    ['troca de ELSE true por ELSE false', realSupabaseSheetsWithCheck.replace('ELSE true', 'ELSE false')],
+  ];
+
+  for (const [label, mutatedWithCheck] of semanticMutations) {
+    const negativePolicies = expectedPolicies.map((p) =>
+      p.policyname === 'sheets_update_own' ? { ...p, withCheck: mutatedWithCheck } : p,
+    );
+    const negativeAudit = auditRlsPolicies(expectedPolicies, negativePolicies);
+    assert.equal(
+      negativeAudit.verdict,
+      'REPROVADO',
+      `Mutação semântica deveria reprovar: ${label}`,
+    );
+    assert.equal(
+      negativeAudit.rows.find((r) => r.policyname === 'sheets_update_own')?.auditStatus,
+      'DEFINICAO_DIVERGENTE',
+      `sheets_update_own deveria ficar DEFINICAO_DIVERGENTE em: ${label}`,
+    );
+    assert.equal(
+      negativeAudit.rows.find((r) => r.policyname === 'sheets_update_own')?.divergentFields,
+      'with_check',
+    );
+  }
+
+  // Proteção contra falsos positivos em chamadas de função e strings literais
+  assert.equal(arePolicyExpressionsEquivalent('func(1)::numeric', 'func1'), false);
+  assert.equal(arePolicyExpressionsEquivalent("note = '(1)::numeric'", 'note = 1'), false);
 });
 
 test('Auditoria RLS: detecta alterações de agrupamento com parênteses ((A AND B) OR C vs A AND (B OR C))', () => {
@@ -1044,5 +1128,65 @@ test('005_verify_rls_and_structure.sql evita avanço de sequências de produçã
   assert.match(section10, /10\.G Preservação das sequências de produção \(zero nextval consumido\)/);
   assert.match(section10, /v_seq_diffs\s+IS\s+NULL\s+AND\s+v_seq_before\s*=\s*v_seq_after/i);
 });
+
+test('005_verify_rls_and_structure.sql inspeciona as 5 FKs de user_id via pg_constraint/pg_attribute sem usar constraint_column_usage', () => {
+  const verifyRaw = readSqlRaw(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const section1 = extractSectionBlock(verifyRaw, '-- 1. Colunas', '-- 2. Verificar');
+
+  assert.doesNotMatch(section1, /information_schema\.constraint_column_usage/i);
+  assert.match(section1, /FROM\s+pg_constraint\s+con/i);
+  assert.match(section1, /JOIN\s+pg_attribute\s+a_src/i);
+  assert.match(section1, /JOIN\s+pg_attribute\s+a_tgt/i);
+  assert.match(section1, /a_src\.attname\s*=\s*'user_id'/i);
+  assert.match(section1, /n_tgt\.nspname\s*=\s*'auth'/i);
+  assert.match(section1, /c_tgt\.relname\s*=\s*'users'/i);
+  assert.match(section1, /a_tgt\.attname\s*=\s*'id'/i);
+  assert.match(section1, /WHEN\s+'c'\s+THEN\s+'CASCADE'/i);
+  assert.match(section1, /con\.convalidated/i);
+  assert.match(section1, /v_fk_validated\s+IS\s+TRUE/i);
+
+  for (const tbl of [
+    'projects',
+    'bend_radius_presets',
+    'material_catalog',
+    'part_templates',
+    'app_settings',
+  ]) {
+    assert.match(section1, new RegExp(`'${tbl}'`), `Tabela ausente na Seção 1: ${tbl}`);
+  }
+});
+
+test('005_verify_rls_and_structure.sql valida rls_auto_enable() condicionalmente (7.3b) sem aceitar outras SECURITY DEFINER inesperadas (7.4)', () => {
+  const verifyRaw = readSqlRaw(VERIFICATION_DIR, '005_verify_rls_and_structure.sql');
+  const section7 = extractSectionBlock(verifyRaw, '-- 7.', '-- 8.');
+
+  // Validação cumulativa obrigatória de public.rls_auto_enable() e ensure_rls
+  assert.match(section7, /p\.proname\s*=\s*'rls_auto_enable'/i);
+  assert.match(section7, /v_ret_type\s*=\s*'event_trigger'/i);
+  assert.match(section7, /v_owner_name\s*=\s*'postgres'/i);
+  assert.match(section7, /array_length\(v_config,\s*1\)\s*=\s*1/i);
+  assert.match(section7, /'search_path=pg_catalog'/i);
+  assert.match(section7, /FROM\s+pg_event_trigger\s+et/i);
+  assert.match(section7, /et\.evtname\s*=\s*'ensure_rls'/i);
+  assert.match(section7, /et\.evtevent\s*=\s*'ddl_command_end'/i);
+  assert.match(section7, /et\.evtenabled\s+IN\s*\('O',\s*'A'\)/i);
+  assert.match(section7, /pg_event_trigger_ddl_commands/i);
+  assert.match(section7, /pg_catalog\\\.pg_class/i);
+  assert.match(section7, /enable\\s\+row\\s\+level\\s\+security/i);
+
+  // 7.4 só exclui rls_auto_enable se TODAS as condições cumulativas forem verdadeiras (v_rls_auto_enable_valid AND p.oid = v_rls_auto_enable_oid)
+  assert.match(
+    section7,
+    /p\.proname\s*<>\s*'sync_identity_sequences'[\s\S]*?AND\s+NOT\s*\(\s*v_rls_auto_enable_valid\s+AND\s+p\.oid\s*=\s*v_rls_auto_enable_oid\s*\)/i,
+  );
+
+  // Não altera privilégios ou event triggers no banco (ignora strings literais de regex)
+  const section7WithoutStrings = section7.replace(/'(?:[^']|'')*'/g, "''");
+  assert.doesNotMatch(
+    section7WithoutStrings,
+    /\b(?:REVOKE|GRANT|ALTER\s+FUNCTION|DROP\s+EVENT\s+TRIGGER)\b/i,
+  );
+});
+
 
 

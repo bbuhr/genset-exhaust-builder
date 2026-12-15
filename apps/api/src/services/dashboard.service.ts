@@ -12,13 +12,13 @@ export class DashboardService {
   constructor(private readonly repos: RepositoriesBundle) {}
 
   async getDashboard(): Promise<DashboardSummary> {
-    const [totalProjects, totalParts, totalSheets, countsMap, recent] = await Promise.all([
+    const [totalProjects, totalParts, totalSheets, recent] = await Promise.all([
       this.repos.projects.countAll(),
       this.repos.parts.countAll(),
       this.repos.sheets.countAll(),
-      this.repos.parts.countByProjectGrouped(),
       this.repos.projects.list(6),
     ]);
+    const countsMap = await this.repos.parts.countByProjectGrouped(recent.map((p) => p.id));
 
     return {
       totalProjects,

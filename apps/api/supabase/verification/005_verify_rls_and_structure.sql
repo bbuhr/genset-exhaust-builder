@@ -49,6 +49,7 @@ DECLARE
   v_nullable TEXT;
   v_fk_count INTEGER;
   v_delete_rule TEXT;
+  v_fk_validated BOOLEAN;
   v_ok BOOLEAN;
   v_sqlstate TEXT;
   v_errm TEXT;
@@ -72,30 +73,53 @@ BEGIN
         AND c.table_name = v_tbl
         AND c.column_name = 'user_id';
 
-      SELECT COUNT(*)::INTEGER, MIN(rc.delete_rule)
-      INTO v_fk_count, v_delete_rule
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name
-       AND tc.table_schema = kcu.table_schema
-      JOIN information_schema.constraint_column_usage ccu
-        ON ccu.constraint_name = tc.constraint_name
-      JOIN information_schema.referential_constraints rc
-        ON rc.constraint_name = tc.constraint_name
-       AND rc.constraint_schema = tc.table_schema
-      WHERE tc.table_schema = 'public'
-        AND tc.table_name = v_tbl
-        AND tc.constraint_type = 'FOREIGN KEY'
-        AND kcu.column_name = 'user_id'
-        AND ccu.table_schema = 'auth'
-        AND ccu.table_name = 'users'
-        AND ccu.column_name = 'id';
+      SELECT
+        COUNT(*)::INTEGER,
+        MIN(
+          CASE con.confdeltype
+            WHEN 'c' THEN 'CASCADE'
+            WHEN 'a' THEN 'NO ACTION'
+            WHEN 'r' THEN 'RESTRICT'
+            WHEN 'n' THEN 'SET NULL'
+            WHEN 'd' THEN 'SET DEFAULT'
+            ELSE con.confdeltype::text
+          END
+        ),
+        COALESCE(BOOL_AND(con.convalidated), FALSE)
+      INTO v_fk_count, v_delete_rule, v_fk_validated
+      FROM pg_constraint con
+      JOIN pg_class c_src
+        ON c_src.oid = con.conrelid
+      JOIN pg_namespace n_src
+        ON n_src.oid = c_src.relnamespace
+      JOIN pg_attribute a_src
+        ON a_src.attrelid = con.conrelid
+       AND a_src.attnum = con.conkey[1]
+      JOIN pg_class c_tgt
+        ON c_tgt.oid = con.confrelid
+      JOIN pg_namespace n_tgt
+        ON n_tgt.oid = c_tgt.relnamespace
+      JOIN pg_attribute a_tgt
+        ON a_tgt.attrelid = con.confrelid
+       AND a_tgt.attnum = con.confkey[1]
+      WHERE n_src.nspname = 'public'
+        AND c_src.relname = v_tbl
+        AND con.contype = 'f'
+        AND array_length(con.conkey, 1) = 1
+        AND array_length(con.confkey, 1) = 1
+        AND a_src.attname = 'user_id'
+        AND NOT a_src.attisdropped
+        AND n_tgt.nspname = 'auth'
+        AND c_tgt.relname = 'users'
+        AND a_tgt.attname = 'id'
+        AND NOT a_tgt.attisdropped;
 
       v_ok := (
         v_col_type = 'uuid'
         AND v_nullable = 'YES'
         AND v_fk_count >= 1
         AND v_delete_rule = 'CASCADE'
+        AND v_fk_validated IS TRUE
       );
 
       INSERT INTO pg_temp.verify_results (section, test_name, status, details, expected, error_code)
@@ -104,13 +128,14 @@ BEGIN
         format('Coluna user_id e FK auth.users(id) em public.%s', v_tbl),
         CASE WHEN v_ok THEN 'APROVADO' ELSE 'REPROVADO' END,
         format(
-          'type=%s, nullable=%s, fk_auth_users=%s, delete_rule=%s',
+          'type=%s, nullable=%s, fk_auth_users=%s, delete_rule=%s, validated=%s',
           COALESCE(v_col_type, 'AUSENTE'),
           COALESCE(v_nullable, 'N/A'),
           COALESCE(v_fk_count, 0),
-          COALESCE(v_delete_rule, 'N/A')
+          COALESCE(v_delete_rule, 'N/A'),
+          COALESCE(v_fk_validated, FALSE)
         ),
-        'type=uuid, nullable=YES, fk_auth_users>=1, delete_rule=CASCADE',
+        'type=uuid, nullable=YES, fk_auth_users>=1, delete_rule=CASCADE, validated=true',
         NULL
       );
     EXCEPTION
@@ -122,7 +147,7 @@ BEGIN
           format('Coluna user_id e FK auth.users(id) em public.%s', v_tbl),
           'REPROVADO',
           format('Erro ao inspecionar coluna/FK: %s', v_errm),
-          'type=uuid, nullable=YES, fk_auth_users>=1, delete_rule=CASCADE',
+          'type=uuid, nullable=YES, fk_auth_users>=1, delete_rule=CASCADE, validated=true',
           v_sqlstate
         );
     END;
@@ -415,7 +440,7 @@ BEGIN
         ARRAY['authenticated']::name[],
         'INSERT',
         NULL::TEXT,
-        '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND (jsonb_typeof(part_ids_json) = ''array'') AND (NOT (EXISTS (SELECT 1 FROM jsonb_array_elements(sheets.part_ids_json) AS elem(val) WHERE CASE WHEN ((jsonb_typeof(elem.val) = ''number'') AND ((elem.val #>> ''{}'')::NUMERIC = trunc((elem.val #>> ''{}'')::NUMERIC)) AND ((elem.val #>> ''{}'')::NUMERIC >= 1) AND ((elem.val #>> ''{}'')::NUMERIC <= 9223372036854775807)) THEN (NOT (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = (elem.val #>> ''{}'')::BIGINT) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))) ELSE TRUE END))))'
+        '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND (jsonb_typeof(part_ids_json) = ''array'') AND (NOT (EXISTS (SELECT 1 FROM jsonb_array_elements(sheets.part_ids_json) AS elem(val) WHERE CASE WHEN ((jsonb_typeof(elem.val) = ''number'') AND (((elem.val #>> ''{}''))::NUMERIC = trunc(((elem.val #>> ''{}''))::NUMERIC)) AND (((elem.val #>> ''{}''))::NUMERIC >= 1) AND (((elem.val #>> ''{}''))::NUMERIC <= 9223372036854775807)) THEN (NOT (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = ((elem.val #>> ''{}''))::BIGINT) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))) ELSE TRUE END))))'
       ),
       (
         'sheets',
@@ -424,7 +449,7 @@ BEGIN
         ARRAY['authenticated']::name[],
         'UPDATE',
         '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))',
-        '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND (jsonb_typeof(part_ids_json) = ''array'') AND (NOT (EXISTS (SELECT 1 FROM jsonb_array_elements(sheets.part_ids_json) AS elem(val) WHERE CASE WHEN ((jsonb_typeof(elem.val) = ''number'') AND ((elem.val #>> ''{}'')::NUMERIC = trunc((elem.val #>> ''{}'')::NUMERIC)) AND ((elem.val #>> ''{}'')::NUMERIC >= 1) AND ((elem.val #>> ''{}'')::NUMERIC <= 9223372036854775807)) THEN (NOT (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = (elem.val #>> ''{}'')::BIGINT) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))) ELSE TRUE END))))'
+        '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND (jsonb_typeof(part_ids_json) = ''array'') AND (NOT (EXISTS (SELECT 1 FROM jsonb_array_elements(sheets.part_ids_json) AS elem(val) WHERE CASE WHEN ((jsonb_typeof(elem.val) = ''number'') AND (((elem.val #>> ''{}''))::NUMERIC = trunc(((elem.val #>> ''{}''))::NUMERIC)) AND (((elem.val #>> ''{}''))::NUMERIC >= 1) AND (((elem.val #>> ''{}''))::NUMERIC <= 9223372036854775807)) THEN (NOT (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = ((elem.val #>> ''{}''))::BIGINT) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))) ELSE TRUE END))))'
       ),
       (
         'sheets',
@@ -690,6 +715,33 @@ BEGIN
             ELSE (
               SELECT btrim(
                 COALESCE(
+                  (
+                    SELECT string_agg(
+                      CASE
+                        WHEN p2_wrap.tok LIKE '''%' OR p2_wrap.tok LIKE '"%'
+                          THEN p2_wrap.tok
+                        ELSE
+                          regexp_replace(
+                            p2_wrap.tok,
+                            '(^|[^a-z0-9_\)])\(([0-9]+)\)\s*::\s*(?:bigint|numeric)(?![a-z0-9_\[\.])',
+                            '\1\2',
+                            'g'
+                          )
+                      END,
+                      '' ORDER BY t2.ord
+                    )
+                    FROM regexp_matches(
+                      pass1.expr1,
+                      '(?:''(?:[^'']|'''')*''|"(?:[^"]|"")*"|[^''"]+|''|")',
+                      'g'
+                    ) WITH ORDINALITY AS t2(m, ord)
+                    CROSS JOIN LATERAL (SELECT t2.m[1] AS tok) AS p2_wrap
+                  ),
+                  ''
+                )
+              )
+              FROM (
+                SELECT COALESCE(
                   string_agg(
                     CASE
                       WHEN tok_wrap.tok ~* '^''\{\}''\s*::\s*text\[\]$'
@@ -727,14 +779,14 @@ BEGIN
                     '' ORDER BY t.ord
                   ),
                   ''
-                )
-              )
-              FROM regexp_matches(
-                inputs.raw_expr,
-                '(?:''(?:[^'']|'''')*''(?:\s*::\s*(?:text\[\]|text|bigint|numeric)(?![a-z0-9_\[]))?|"(?:[^"]|"")*"|[^''"]+|''|")',
-                'g'
-              ) WITH ORDINALITY AS t(m, ord)
-              CROSS JOIN LATERAL (SELECT t.m[1] AS tok) AS tok_wrap
+                ) AS expr1
+                FROM regexp_matches(
+                  inputs.raw_expr,
+                  '(?:''(?:[^'']|'''')*''(?:\s*::\s*(?:text\[\]|text|bigint|numeric)(?![a-z0-9_\[]))?|"(?:[^"]|"")*"|[^''"]+|''|")',
+                  'g'
+                ) WITH ORDINALITY AS t(m, ord)
+                CROSS JOIN LATERAL (SELECT t.m[1] AS tok) AS tok_wrap
+              ) AS pass1
             )
           END AS norm_expr
         FROM (
@@ -850,8 +902,8 @@ BEGIN
       ('parts', 'parts_update_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'UPDATE', '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = parts.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))', '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = parts.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))'),
       ('parts', 'parts_delete_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'DELETE', '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = parts.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))', NULL::TEXT),
       ('sheets', 'sheets_select_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'SELECT', '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))', NULL::TEXT),
-      ('sheets', 'sheets_insert_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'INSERT', NULL::TEXT, '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND (jsonb_typeof(part_ids_json) = ''array'') AND (NOT (EXISTS (SELECT 1 FROM jsonb_array_elements(sheets.part_ids_json) AS elem(val) WHERE CASE WHEN ((jsonb_typeof(elem.val) = ''number'') AND ((elem.val #>> ''{}'')::NUMERIC = trunc((elem.val #>> ''{}'')::NUMERIC)) AND ((elem.val #>> ''{}'')::NUMERIC >= 1) AND ((elem.val #>> ''{}'')::NUMERIC <= 9223372036854775807)) THEN (NOT (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = (elem.val #>> ''{}'')::BIGINT) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))) ELSE TRUE END))))'),
-      ('sheets', 'sheets_update_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'UPDATE', '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))', '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND (jsonb_typeof(part_ids_json) = ''array'') AND (NOT (EXISTS (SELECT 1 FROM jsonb_array_elements(sheets.part_ids_json) AS elem(val) WHERE CASE WHEN ((jsonb_typeof(elem.val) = ''number'') AND ((elem.val #>> ''{}'')::NUMERIC = trunc((elem.val #>> ''{}'')::NUMERIC)) AND ((elem.val #>> ''{}'')::NUMERIC >= 1) AND ((elem.val #>> ''{}'')::NUMERIC <= 9223372036854775807)) THEN (NOT (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = (elem.val #>> ''{}'')::BIGINT) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))) ELSE TRUE END))))'),
+      ('sheets', 'sheets_insert_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'INSERT', NULL::TEXT, '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND (jsonb_typeof(part_ids_json) = ''array'') AND (NOT (EXISTS (SELECT 1 FROM jsonb_array_elements(sheets.part_ids_json) AS elem(val) WHERE CASE WHEN ((jsonb_typeof(elem.val) = ''number'') AND (((elem.val #>> ''{}''))::NUMERIC = trunc(((elem.val #>> ''{}''))::NUMERIC)) AND (((elem.val #>> ''{}''))::NUMERIC >= 1) AND (((elem.val #>> ''{}''))::NUMERIC <= 9223372036854775807)) THEN (NOT (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = ((elem.val #>> ''{}''))::BIGINT) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))) ELSE TRUE END))))'),
+      ('sheets', 'sheets_update_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'UPDATE', '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))', '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND (jsonb_typeof(part_ids_json) = ''array'') AND (NOT (EXISTS (SELECT 1 FROM jsonb_array_elements(sheets.part_ids_json) AS elem(val) WHERE CASE WHEN ((jsonb_typeof(elem.val) = ''number'') AND (((elem.val #>> ''{}''))::NUMERIC = trunc(((elem.val #>> ''{}''))::NUMERIC)) AND (((elem.val #>> ''{}''))::NUMERIC >= 1) AND (((elem.val #>> ''{}''))::NUMERIC <= 9223372036854775807)) THEN (NOT (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = ((elem.val #>> ''{}''))::BIGINT) AND (pt.project_id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))) ELSE TRUE END))))'),
       ('sheets', 'sheets_delete_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'DELETE', '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = sheets.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))', NULL::TEXT),
       ('bom_items', 'bom_items_select_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'SELECT', '(EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = bom_items.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))', NULL::TEXT),
       ('bom_items', 'bom_items_insert_own', 'PERMISSIVE', ARRAY['authenticated']::name[], 'INSERT', NULL::TEXT, '((EXISTS (SELECT 1 FROM public.projects p WHERE ((p.id = bom_items.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid()))))) AND ((part_id IS NULL) OR (EXISTS (SELECT 1 FROM (public.parts pt JOIN public.projects p ON ((p.id = pt.project_id))) WHERE ((pt.id = bom_items.part_id) AND (pt.project_id = bom_items.project_id) AND (p.user_id IS NOT NULL) AND (p.user_id = (SELECT auth.uid())))))))'),
@@ -930,6 +982,33 @@ BEGIN
             ELSE (
               SELECT btrim(
                 COALESCE(
+                  (
+                    SELECT string_agg(
+                      CASE
+                        WHEN p2_wrap.tok LIKE '''%' OR p2_wrap.tok LIKE '"%'
+                          THEN p2_wrap.tok
+                        ELSE
+                          regexp_replace(
+                            p2_wrap.tok,
+                            '(^|[^a-z0-9_\)])\(([0-9]+)\)\s*::\s*(?:bigint|numeric)(?![a-z0-9_\[\.])',
+                            '\1\2',
+                            'g'
+                          )
+                      END,
+                      '' ORDER BY t2.ord
+                    )
+                    FROM regexp_matches(
+                      pass1.expr1,
+                      '(?:''(?:[^'']|'''')*''|"(?:[^"]|"")*"|[^''"]+|''|")',
+                      'g'
+                    ) WITH ORDINALITY AS t2(m, ord)
+                    CROSS JOIN LATERAL (SELECT t2.m[1] AS tok) AS p2_wrap
+                  ),
+                  ''
+                )
+              )
+              FROM (
+                SELECT COALESCE(
                   string_agg(
                     CASE
                       WHEN tok_wrap.tok ~* '^''\{\}''\s*::\s*text\[\]$'
@@ -967,14 +1046,14 @@ BEGIN
                     '' ORDER BY t.ord
                   ),
                   ''
-                )
-              )
-              FROM regexp_matches(
-                inputs.raw_expr,
-                '(?:''(?:[^'']|'''')*''(?:\s*::\s*(?:text\[\]|text|bigint|numeric)(?![a-z0-9_\[]))?|"(?:[^"]|"")*"|[^''"]+|''|")',
-                'g'
-              ) WITH ORDINALITY AS t(m, ord)
-              CROSS JOIN LATERAL (SELECT t.m[1] AS tok) AS tok_wrap
+                ) AS expr1
+                FROM regexp_matches(
+                  inputs.raw_expr,
+                  '(?:''(?:[^'']|'''')*''(?:\s*::\s*(?:text\[\]|text|bigint|numeric)(?![a-z0-9_\[]))?|"(?:[^"]|"")*"|[^''"]+|''|")',
+                  'g'
+                ) WITH ORDINALITY AS t(m, ord)
+                CROSS JOIN LATERAL (SELECT t.m[1] AS tok) AS tok_wrap
+              ) AS pass1
             )
           END AS norm_expr
         FROM (
@@ -1357,6 +1436,13 @@ DECLARE
   v_srv_exec BOOLEAN;
   v_unexpected_definer TEXT;
   v_trg_exists BOOLEAN;
+  v_ret_type TEXT;
+  v_owner_name TEXT;
+  v_prosrc TEXT;
+  v_evt_ok BOOLEAN;
+  v_body_ok BOOLEAN;
+  v_rls_auto_enable_oid OID;
+  v_rls_auto_enable_valid BOOLEAN := FALSE;
   v_ok BOOLEAN;
   v_sqlstate TEXT;
   v_errm TEXT;
@@ -1473,6 +1559,91 @@ BEGIN
       VALUES ('7. Funções e Triggers', 'Função public.sync_identity_sequences()', 'REPROVADO', v_errm, 'Restrita a service_role', v_sqlstate);
   END;
 
+  -- 7.3b: Função preexistente do Supabase `public.rls_auto_enable()` e event trigger `ensure_rls`
+  BEGIN
+    v_oid := NULL;
+    v_rls_auto_enable_oid := NULL;
+    v_rls_auto_enable_valid := FALSE;
+
+    SELECT p.oid, p.prosecdef, p.prorettype::regtype::text, pg_get_userbyid(p.proowner), p.proconfig, p.prosrc
+    INTO v_oid, v_secdef, v_ret_type, v_owner_name, v_config, v_prosrc
+    FROM pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace
+      AND p.proname = 'rls_auto_enable'
+      AND p.pronargs = 0;
+
+    IF v_oid IS NULL THEN
+      INSERT INTO pg_temp.verify_results (section, test_name, status, details, expected, error_code)
+      VALUES (
+        '7. Funções e Triggers',
+        'Função preexistente public.rls_auto_enable() e event trigger ensure_rls',
+        'APROVADO',
+        'Não instalada neste ambiente (recurso opcional nativo do Supabase)',
+        'Ausente ou conforme: event_trigger, owner=postgres, search_path=pg_catalog, ensure_rls ativo e corpo seguro',
+        NULL
+      );
+    ELSE
+      SELECT EXISTS (
+        SELECT 1
+        FROM pg_event_trigger et
+        WHERE et.evtfoid = v_oid
+          AND et.evtname = 'ensure_rls'
+          AND et.evtevent = 'ddl_command_end'
+          AND et.evtenabled IN ('O', 'A')
+          AND pg_get_userbyid(et.evtowner) = 'postgres'
+          AND et.evttags @> ARRAY['CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO']::TEXT[]
+      ) INTO v_evt_ok;
+
+      v_body_ok := (
+        v_prosrc ~* 'pg_event_trigger_ddl_commands\s*\(\s*\)'
+        AND v_prosrc ~* 'cmd\.schema_name\s+IN\s*\(\s*''public''\s*\)'
+        AND v_prosrc ~* 'pg_catalog\.pg_class'
+        AND v_prosrc ~* 'alter\s+table\s+if\s+exists\s+%I\.%I\s+enable\s+row\s+level\s+security'
+        AND v_prosrc !~* '\y(?:grant|revoke|create\s+policy|drop|delete|truncate|set\s+role)\y'
+      );
+
+      v_rls_auto_enable_valid := (
+        v_secdef IS TRUE
+        AND v_ret_type = 'event_trigger'
+        AND v_owner_name = 'postgres'
+        AND v_config IS NOT NULL
+        AND array_length(v_config, 1) = 1
+        AND regexp_replace(lower(v_config[1]), '\s+', '', 'g') = 'search_path=pg_catalog'
+        AND v_evt_ok IS TRUE
+        AND v_body_ok IS TRUE
+      );
+
+      IF v_rls_auto_enable_valid THEN
+        v_rls_auto_enable_oid := v_oid;
+      END IF;
+
+      INSERT INTO pg_temp.verify_results (section, test_name, status, details, expected, error_code)
+      VALUES (
+        '7. Funções e Triggers',
+        'Função preexistente public.rls_auto_enable() e event trigger ensure_rls',
+        CASE WHEN v_rls_auto_enable_valid THEN 'APROVADO' ELSE 'REPROVADO' END,
+        format(
+          'mode=%s | ret=%s | owner=%s | config=%s | ensure_rls_ativo=%s | body_ok=%s',
+          CASE WHEN v_secdef THEN 'SECURITY DEFINER' ELSE 'SECURITY INVOKER' END,
+          COALESCE(v_ret_type, 'NULL'),
+          COALESCE(v_owner_name, 'NULL'),
+          COALESCE(array_to_string(v_config, '; '), 'NULL'),
+          COALESCE(v_evt_ok, FALSE),
+          COALESCE(v_body_ok, FALSE)
+        ),
+        'SECURITY DEFINER | ret=event_trigger | owner=postgres | config=search_path=pg_catalog | ensure_rls ativo (ddl_command_end) | body_ok=true',
+        NULL
+      );
+    END IF;
+  EXCEPTION
+    WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE, v_errm = MESSAGE_TEXT;
+      v_rls_auto_enable_oid := NULL;
+      v_rls_auto_enable_valid := FALSE;
+      INSERT INTO pg_temp.verify_results (section, test_name, status, details, expected, error_code)
+      VALUES ('7. Funções e Triggers', 'Função preexistente public.rls_auto_enable() e event trigger ensure_rls', 'REPROVADO', v_errm, 'event_trigger conforme', v_sqlstate);
+  END;
+
   -- 7.4: Nenhuma função SECURITY DEFINER inesperada em public
   BEGIN
     SELECT string_agg(p.proname, ', ' ORDER BY p.proname)
@@ -1480,7 +1651,8 @@ BEGIN
     FROM pg_proc p
     WHERE p.pronamespace = 'public'::regnamespace
       AND p.prosecdef IS TRUE
-      AND p.proname <> 'sync_identity_sequences';
+      AND p.proname <> 'sync_identity_sequences'
+      AND NOT (v_rls_auto_enable_valid AND p.oid = v_rls_auto_enable_oid);
 
     INSERT INTO pg_temp.verify_results (section, test_name, status, details, expected, error_code)
     VALUES (
@@ -1488,7 +1660,7 @@ BEGIN
       'Ausência de funções SECURITY DEFINER inesperadas em public',
       CASE WHEN v_unexpected_definer IS NULL THEN 'APROVADO' ELSE 'REPROVADO' END,
       format('inesperadas=%s', COALESCE(v_unexpected_definer, 'NENHUMA')),
-      'inesperadas=NENHUMA (apenas sync_identity_sequences permitida)',
+      'inesperadas=NENHUMA (apenas sync_identity_sequences e rls_auto_enable event_trigger conforme permitidas)',
       NULL
     );
   EXCEPTION

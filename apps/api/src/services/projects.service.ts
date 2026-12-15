@@ -10,10 +10,8 @@ export class ProjectsService {
   constructor(private readonly repos: RepositoriesBundle) {}
 
   async listProjects(search?: string): Promise<ProjectRecord[]> {
-    const [projects, countsMap] = await Promise.all([
-      this.repos.projects.list(),
-      this.repos.parts.countByProjectGrouped(),
-    ]);
+    const projects = await this.repos.projects.list();
+    const countsMap = await this.repos.parts.countByProjectGrouped(projects.map((p) => p.id));
     const term = (search ?? '').trim().toLowerCase();
 
     return projects

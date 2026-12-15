@@ -11,7 +11,10 @@ export interface CreateMaterialInput {
 }
 
 export class MaterialsRepository {
-  constructor(private readonly getClient: () => SupabaseClient) {}
+  constructor(
+    private readonly getClient: () => SupabaseClient,
+    private readonly userId?: string,
+  ) {}
 
   async countAll(): Promise<number> {
     try {
@@ -39,11 +42,32 @@ export class MaterialsRepository {
     }
   }
 
+  async findMetaById(id: number): Promise<{ id: number; userId: string | null } | null> {
+    try {
+      const { data, error } = await this.getClient()
+        .from('material_catalog')
+        .select('id, user_id')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (error) throw mapSupabaseError(error, { entity: 'catálogo de materiais' });
+      if (!data) return null;
+      const row = data as { id: number | string; user_id?: string | null };
+      return {
+        id: Number(row.id),
+        userId: row.user_id == null ? null : String(row.user_id),
+      };
+    } catch (err) {
+      throw mapSupabaseError(err, { entity: 'catálogo de materiais' });
+    }
+  }
+
   async create(input: CreateMaterialInput): Promise<MaterialCatalogItem> {
     try {
       const { data, error } = await this.getClient()
         .from('material_catalog')
         .insert({
+          ...(this.userId ? { user_id: this.userId } : {}),
           code: input.code,
           description: input.description,
           unit: input.unit,
@@ -74,6 +98,7 @@ export class MaterialsRepository {
         .from('material_catalog')
         .insert(
           inputs.map((i) => ({
+            ...(this.userId ? { user_id: this.userId } : {}),
             code: i.code,
             description: i.description,
             unit: i.unit,
@@ -96,11 +121,11 @@ export class MaterialsRepository {
 
   async delete(id: number): Promise<boolean> {
     try {
-      const { data, error } = await this.getClient()
-        .from('material_catalog')
-        .delete()
-        .eq('id', id)
-        .select('id');
+      let query = this.getClient().from('material_catalog').delete().eq('id', id);
+      if (this.userId) {
+        query = query.eq('user_id', this.userId);
+      }
+      const { data, error } = await query.select('id');
 
       if (error) throw mapSupabaseError(error, { entity: 'catálogo de materiais' });
       return Array.isArray(data) && data.length > 0;

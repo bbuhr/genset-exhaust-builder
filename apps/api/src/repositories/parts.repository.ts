@@ -44,9 +44,16 @@ export class PartsRepository {
     }
   }
 
-  async countByProjectGrouped(): Promise<Map<number, number>> {
+  async countByProjectGrouped(projectIds?: number[]): Promise<Map<number, number>> {
+    if (projectIds && projectIds.length === 0) {
+      return new Map<number, number>();
+    }
     try {
-      const { data, error } = await this.getClient().from('parts').select('project_id');
+      let query = this.getClient().from('parts').select('project_id');
+      if (projectIds && projectIds.length > 0) {
+        query = query.in('project_id', projectIds);
+      }
+      const { data, error } = await query;
       if (error) throw mapSupabaseError(error, { entity: 'peças' });
       const counts = new Map<number, number>();
       for (const row of (data ?? []) as { project_id: number | string }[]) {

@@ -168,7 +168,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onUseTemplateInEditor 
                   <td className="py-2.5 px-4 text-right">
                     <button
                       type="button"
-                      onClick={() => api.deleteBendPreset(p.id).then(loadAll)}
+                      onClick={() =>
+                        api
+                          .deleteBendPreset(p.id)
+                          .then(loadAll)
+                          .catch((err) =>
+                            setError(err instanceof Error ? err.message : 'Erro ao remover preset.'),
+                          )
+                      }
                       aria-label={`Remover preset ${p.name}`}
                       className="text-red-600 hover:text-red-800 p-1"
                     >
@@ -240,7 +247,16 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onUseTemplateInEditor 
                   <td className="py-2.5 px-4 text-right">
                     <button
                       type="button"
-                      onClick={() => api.deleteMaterial(m.id).then(loadAll)}
+                      onClick={() =>
+                        api
+                          .deleteMaterial(m.id)
+                          .then(loadAll)
+                          .catch((err) =>
+                            setError(
+                              err instanceof Error ? err.message : 'Erro ao remover material.',
+                            ),
+                          )
+                      }
                       aria-label={`Remover material ${m.code}`}
                       className="text-red-600 hover:text-red-800 p-1"
                     >
@@ -278,7 +294,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onUseTemplateInEditor 
                 </button>
                 <button
                   type="button"
-                  onClick={() => api.deleteTemplate(t.id).then(loadAll)}
+                  onClick={() =>
+                    api
+                      .deleteTemplate(t.id)
+                      .then(loadAll)
+                      .catch((err) =>
+                        setError(err instanceof Error ? err.message : 'Erro ao remover modelo.'),
+                      )
+                  }
                   aria-label={`Excluir modelo ${t.name}`}
                   className="p-1.5 text-red-600 hover:text-red-800"
                 >

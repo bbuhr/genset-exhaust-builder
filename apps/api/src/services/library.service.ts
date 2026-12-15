@@ -32,7 +32,17 @@ export class LibraryService {
   }
 
   async deleteBendPreset(id: number): Promise<void> {
-    await this.repos.presets.delete(id);
+    const meta = await this.repos.presets.findMetaById(id);
+    if (!meta) {
+      throw new DomainError(404, 'Preset de raio não encontrado.');
+    }
+    if (meta.userId === null) {
+      throw new DomainError(403, 'Registros globais da biblioteca não podem ser excluídos.');
+    }
+    const deleted = await this.repos.presets.delete(id);
+    if (!deleted) {
+      throw new DomainError(404, 'Preset de raio não encontrado.');
+    }
   }
 
   async listMaterials(): Promise<MaterialCatalogItem[]> {
@@ -57,7 +67,17 @@ export class LibraryService {
   }
 
   async deleteMaterial(id: number): Promise<void> {
-    await this.repos.materials.delete(id);
+    const meta = await this.repos.materials.findMetaById(id);
+    if (!meta) {
+      throw new DomainError(404, 'Material não encontrado.');
+    }
+    if (meta.userId === null) {
+      throw new DomainError(403, 'Registros globais da biblioteca não podem ser excluídos.');
+    }
+    const deleted = await this.repos.materials.delete(id);
+    if (!deleted) {
+      throw new DomainError(404, 'Material não encontrado.');
+    }
   }
 
   async listTemplates(): Promise<PartTemplateItem[]> {
@@ -81,6 +101,16 @@ export class LibraryService {
   }
 
   async deleteTemplate(id: number): Promise<void> {
-    await this.repos.templates.delete(id);
+    const meta = await this.repos.templates.findMetaById(id);
+    if (!meta) {
+      throw new DomainError(404, 'Modelo de peça não encontrado.');
+    }
+    if (meta.userId === null) {
+      throw new DomainError(403, 'Registros globais da biblioteca não podem ser excluídos.');
+    }
+    const deleted = await this.repos.templates.delete(id);
+    if (!deleted) {
+      throw new DomainError(404, 'Modelo de peça não encontrado.');
+    }
   }
 }

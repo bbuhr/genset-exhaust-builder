@@ -4,7 +4,10 @@ import { DomainError, PersistenceError } from '../database/errors.ts';
 import { createRepositories } from '../repositories/index.ts';
 import { createServices } from './index.ts';
 import { ensureInitialSeedData } from './seed.service.ts';
-import { createInMemorySupabaseClient } from '../test-helpers/inMemorySupabase.ts';
+import {
+  createInMemorySupabaseClient,
+  InMemorySupabaseDatabase,
+} from '../test-helpers/inMemorySupabase.ts';
 
 test('Services: CRUD completo de projetos/peças/pranchas/BOM/biblioteca, validação CAD e rollback de duplicação', async () => {
   const { client, db } = createInMemorySupabaseClient();
@@ -115,4 +118,93 @@ test('Services: CRUD completo de projetos/peças/pranchas/BOM/biblioteca, valida
   const s = await services.settings.getSettings();
   await services.settings.updateSettings({ ...s, companyName: 'Empresa Nova' });
   assert.equal((await services.settings.getSettings()).companyName, 'Empresa Nova');
+});
+
+test('Services Ownership: verifica propriedade em listagens, deletes, partIds cruzados e exportações', async () => {
+  const db = new InMemorySupabaseDatabase();
+  const seed = createInMemorySupabaseClient(db);
+  await ensureInitialSeedData(createRepositories(() => seed.client));
+
+  const userA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const userB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+  const svcA = createServices(
+    createRepositories(() => createInMemorySupabaseClient(db, { rlsUserId: userA }).client, {
+      userId: userA,
+    }),
+  );
+  const svcB = createServices(
+    createRepositories(() => createInMemorySupabaseClient(db, { rlsUserId: userB }).client, {
+      userId: userB,
+    }),
+  );
+
+  const projA = await svcA.projects.createProject({ code: 'A1', name: 'Projeto A' });
+  const projB = await svcB.projects.createProject({ code: 'B1', name: 'Projeto B' });
+  const partB = await svcB.parts.createPart(projB.id, {
+    partNumber: 'PB-1',
+    name: 'Peça B',
+    parameters: {
+      category: 'straight',
+      lengthMm: 700,
+      startEnd: { endType: 'plain' },
+      endEnd: { endType: 'plain' },
+    },
+  });
+
+  await assert.rejects(
+    () => svcA.parts.listParts(projB.id),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () => svcA.sheets.listSheets(projB.id),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () => svcA.bom.listBom(projB.id),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () => svcA.sheets.deleteSheet(9999),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () => svcA.bom.deleteBomItem(9999),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () =>
+      svcA.sheets.createSheet(projA.id, {
+        name: 'Prancha Inválida',
+        partIds: [partB.id],
+        titleBlock: {
+          company: 'A',
+          client: 'A',
+          project: 'A1',
+          description: 'D',
+          author: 'A',
+          reviewer: 'A',
+          date: '2026-12-14',
+          scale: 'AUTO',
+          sheetNumber: '01/01',
+          revision: '00',
+        },
+      }),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () => svcA.exports.exportXlsx({ projectId: projB.id }),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () => svcA.exports.exportDxf({ mode: 'sheet', projectId: projB.id }),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+
+  // Registro global da biblioteca retorna 403 ao tentar excluir
+  const presets = await svcA.library.listBendPresets();
+  await assert.rejects(
+    () => svcA.library.deleteBendPreset(presets[0].id),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 403,
+  );
 });

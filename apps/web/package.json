@@ -8,11 +8,13 @@
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx --test src/auth/navigation.test.ts src/auth/supabaseClient.test.ts src/auth/AuthContext.test.tsx src/api/client.test.ts src/components/AuthScreens.test.tsx src/App.auth.test.tsx",
     "clean": "rm -rf dist"
   },
   "dependencies": {
     "@genset/cad-core": "*",
     "@genset/contracts": "*",
+    "@supabase/supabase-js": "^2.120.0",
     "lucide-react": "^0.546.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1"

@@ -2,6 +2,8 @@ export type PersistenceErrorCode =
   | 'CONFIG_MISSING'
   | 'CONNECTION_ERROR'
   | 'AUTH_INVALID'
+  | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
   | 'TABLE_MISSING'
   | 'NOT_FOUND'
   | 'FOREIGN_KEY_VIOLATION'
@@ -101,25 +103,46 @@ export function mapSupabaseError(
   }
 
   if (
-    status === 401 ||
-    status === 403 ||
-    code === '42501' ||
     code === '28P01' ||
     code === '28000' ||
-    code === 'PGRST301' ||
-    code === 'PGRST302' ||
     lowerMsg.includes('invalid api key') ||
-    lowerMsg.includes('invalid key') ||
-    lowerMsg.includes('unauthorized') ||
-    lowerMsg.includes('forbidden') ||
-    lowerMsg.includes('jwt') ||
-    lowerMsg.includes('permission denied')
+    lowerMsg.includes('invalid key')
   ) {
     return new PersistenceError(
       'AUTH_INVALID',
       503,
       'Falha de autenticação ou permissão ao acessar o banco de dados Supabase.',
       code || String(status ?? 'AUTH'),
+    );
+  }
+
+  if (
+    status === 401 ||
+    code === 'PGRST301' ||
+    code === 'PGRST302' ||
+    lowerMsg.includes('jwt') ||
+    lowerMsg.includes('unauthorized')
+  ) {
+    return new PersistenceError(
+      'UNAUTHORIZED',
+      401,
+      'Token de autenticação inválido ou expirado.',
+      code || String(status ?? 'UNAUTHORIZED'),
+    );
+  }
+
+  if (
+    status === 403 ||
+    code === '42501' ||
+    lowerMsg.includes('row-level security') ||
+    lowerMsg.includes('permission denied') ||
+    lowerMsg.includes('forbidden')
+  ) {
+    return new PersistenceError(
+      'FORBIDDEN',
+      403,
+      'Você não tem permissão para realizar esta operação.',
+      code || String(status ?? 'FORBIDDEN'),
     );
   }
 

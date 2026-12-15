@@ -8,8 +8,12 @@ export interface SupabaseConfigStatus {
   missingVars: string[];
 }
 
-let cachedClient: SupabaseClient | null = null;
-let cachedConfigKey = '';
+let cachedAdminClient: SupabaseClient | null = null;
+let cachedAdminConfigKey = '';
+
+export function getSupabaseAnonKey(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.SUPABASE_ANON_KEY ?? env.SUPABASE_PUBLISHABLE_KEY ?? '').trim();
+}
 
 export function getSupabaseConfigStatus(env: NodeJS.ProcessEnv = process.env): SupabaseConfigStatus {
   const missingVars: string[] = [];
@@ -23,6 +27,65 @@ export function getSupabaseConfigStatus(env: NodeJS.ProcessEnv = process.env): S
     configured: missingVars.length === 0,
     missingVars,
   };
+}
+
+export function getSupabasePublicConfigStatus(
+  env: NodeJS.ProcessEnv = process.env,
+): SupabaseConfigStatus {
+  const missingVars: string[] = [];
+  const url = (env.SUPABASE_URL ?? '').trim();
+  const anonKey = getSupabaseAnonKey(env);
+
+  if (!url) missingVars.push('SUPABASE_URL');
+  if (!anonKey) missingVars.push('SUPABASE_ANON_KEY');
+
+  return {
+    configured: missingVars.length === 0,
+    missingVars,
+  };
+}
+
+export function getSupabaseAuthRuntimeStatus(
+  env: NodeJS.ProcessEnv = process.env,
+): SupabaseConfigStatus {
+  const missingVars: string[] = [];
+  const url = (env.SUPABASE_URL ?? '').trim();
+  const anonKey = getSupabaseAnonKey(env);
+  const serviceKey = (env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim();
+
+  if (!url) missingVars.push('SUPABASE_URL');
+  if (!anonKey) missingVars.push('SUPABASE_ANON_KEY');
+  if (!serviceKey) missingVars.push('SUPABASE_SERVICE_ROLE_KEY');
+
+  return {
+    configured: missingVars.length === 0,
+    missingVars,
+  };
+}
+
+function validateSupabaseUrl(url: string): string {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new PersistenceError(
+      'CONFIG_MISSING',
+      503,
+      'Configuração de URL do Supabase inválida no servidor.',
+      'INVALID_SUPABASE_URL',
+    );
+  }
+
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new PersistenceError(
+      'CONFIG_MISSING',
+      503,
+      'Protocolo da URL do Supabase inválido no servidor.',
+      'INVALID_SUPABASE_PROTOCOL',
+    );
+  }
+
+  return parsedUrl.toString().replace(/\/+$/, '');
 }
 
 function createFetchWithTimeout(timeoutMs: number): typeof fetch {
@@ -54,28 +117,9 @@ export function createSupabaseAdminClient(
   serviceRoleKey: string,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): SupabaseClient {
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(url);
-  } catch {
-    throw new PersistenceError(
-      'CONFIG_MISSING',
-      503,
-      'Configuração de URL do Supabase inválida no servidor.',
-      'INVALID_SUPABASE_URL',
-    );
-  }
+  const normalizedUrl = validateSupabaseUrl(url);
 
-  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-    throw new PersistenceError(
-      'CONFIG_MISSING',
-      503,
-      'Protocolo da URL do Supabase inválido no servidor.',
-      'INVALID_SUPABASE_PROTOCOL',
-    );
-  }
-
-  return createClient(parsedUrl.toString().replace(/\/+$/, ''), serviceRoleKey, {
+  return createClient(normalizedUrl, serviceRoleKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
@@ -87,7 +131,56 @@ export function createSupabaseAdminClient(
   });
 }
 
-export function getSupabaseClient(): SupabaseClient {
+/**
+ * Cria um cliente Supabase isolado por requisição usando a chave pública (`anon`/`publishable`)
+ * e o token JWT do usuário autenticado, respeitando integralmente as políticas RLS.
+ */
+export function createSupabaseUserClient(
+  accessToken: string,
+  options: { url?: string; anonKey?: string; timeoutMs?: number } = {},
+): SupabaseClient {
+  const token = accessToken.trim();
+  if (!token) {
+    throw new PersistenceError(
+      'UNAUTHORIZED',
+      401,
+      'Token de autenticação ausente ou inválido.',
+      'UNAUTHORIZED',
+    );
+  }
+
+  const url = (options.url ?? process.env.SUPABASE_URL ?? '').trim();
+  const anonKey = (options.anonKey ?? getSupabaseAnonKey()).trim();
+  if (!url || !anonKey) {
+    throw new PersistenceError(
+      'CONFIG_MISSING',
+      503,
+      'Persistência Supabase não configurada no servidor.',
+      'CONFIG_MISSING',
+    );
+  }
+
+  const normalizedUrl = validateSupabaseUrl(url);
+  return createClient(normalizedUrl, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+    global: {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      fetch: createFetchWithTimeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    },
+  });
+}
+
+/**
+ * Retorna o cliente administrativo (`service_role`), de uso estrito para validação JWT
+ * (`auth.getUser`) e rotinas administrativas internas. Nunca deve ser usado em rotas de usuário.
+ */
+export function getSupabaseAdminClient(): SupabaseClient {
   const status = getSupabaseConfigStatus();
   if (!status.configured) {
     throw new PersistenceError(
@@ -102,84 +195,44 @@ export function getSupabaseClient(): SupabaseClient {
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
   const keyFingerprint = `${url}::${key.length}:${key.slice(0, 4)}`;
 
-  if (!cachedClient || cachedConfigKey !== keyFingerprint) {
-    cachedClient = createSupabaseAdminClient(url, key);
-    cachedConfigKey = keyFingerprint;
+  if (!cachedAdminClient || cachedAdminConfigKey !== keyFingerprint) {
+    cachedAdminClient = createSupabaseAdminClient(url, key);
+    cachedAdminConfigKey = keyFingerprint;
   }
 
-  return cachedClient;
+  return cachedAdminClient;
+}
+
+export function getSupabaseClient(): SupabaseClient {
+  return getSupabaseAdminClient();
 }
 
 export function resetSupabaseClient(): void {
-  cachedClient = null;
-  cachedConfigKey = '';
-}
-
-export type SupabaseKeyKind =
-  | 'sb_secret'
-  | 'sb_publishable'
-  | 'jwt_service_role'
-  | 'jwt_anon'
-  | 'unknown';
-
-function detectSupabaseKeyKind(key: string): SupabaseKeyKind {
-  if (key.startsWith('sb_secret_')) return 'sb_secret';
-  if (key.startsWith('sb_publishable_')) return 'sb_publishable';
-  const parts = key.split('.');
-  if (parts.length === 3 && parts[1]) {
-    try {
-      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
-        role?: unknown;
-      };
-      if (payload.role === 'service_role') return 'jwt_service_role';
-      if (payload.role === 'anon') return 'jwt_anon';
-    } catch {
-      return 'unknown';
-    }
-  }
-  return 'unknown';
+  cachedAdminClient = null;
+  cachedAdminConfigKey = '';
 }
 
 export async function checkSupabaseHealth(): Promise<{
   configured: boolean;
   connected: boolean;
-  restStatus?: number;
-  restContentType?: string;
-  keyKind?: SupabaseKeyKind;
-  urlShape?: {
-    isHttps: boolean;
-    isSupabaseCoHost: boolean;
-    hasRootPathOnly: boolean;
-  };
   errorCode?: string;
-  technicalCode?: string;
 }> {
-  const status = getSupabaseConfigStatus();
+  const status = getSupabaseAuthRuntimeStatus();
   if (!status.configured) {
     return { configured: false, connected: false, errorCode: 'CONFIG_MISSING' };
   }
 
   const url = process.env.SUPABASE_URL!.trim().replace(/\/+$/, '');
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
-  const keyKind = detectSupabaseKeyKind(key);
+  const anonKey = getSupabaseAnonKey();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
 
-  let urlShape:
-    | { isHttps: boolean; isSupabaseCoHost: boolean; hasRootPathOnly: boolean }
-    | undefined;
   try {
-    const parsed = new URL(url);
-    urlShape = {
-      isHttps: parsed.protocol === 'https:',
-      isSupabaseCoHost: parsed.hostname.endsWith('.supabase.co'),
-      hasRootPathOnly: parsed.pathname === '' || parsed.pathname === '/',
-    };
+    validateSupabaseUrl(url);
   } catch {
     return {
       configured: true,
       connected: false,
-      keyKind,
       errorCode: 'CONFIG_MISSING',
-      technicalCode: 'INVALID_SUPABASE_URL',
     };
   }
 
@@ -187,8 +240,7 @@ export async function checkSupabaseHealth(): Promise<{
     const restRes = await fetch(`${url}/rest/v1/`, {
       method: 'GET',
       headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
+        apikey: anonKey,
       },
       signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
     });
@@ -198,12 +250,19 @@ export async function checkSupabaseHealth(): Promise<{
       return {
         configured: true,
         connected: false,
-        restStatus: restRes.status,
-        ...(restContentType ? { restContentType } : {}),
-        keyKind,
-        urlShape,
         errorCode: 'AUTH_INVALID',
-        technicalCode: String(restRes.status),
+      };
+    }
+
+    if (!restRes.ok) {
+      const mapped = mapSupabaseError({
+        status: restRes.status,
+        message: `Supabase REST health HTTP ${restRes.status}`,
+      });
+      return {
+        configured: true,
+        connected: false,
+        errorCode: mapped.code,
       };
     }
 
@@ -211,50 +270,57 @@ export async function checkSupabaseHealth(): Promise<{
       return {
         configured: true,
         connected: false,
-        restStatus: restRes.status,
-        restContentType,
-        keyKind,
-        urlShape,
         errorCode: 'CONNECTION_ERROR',
-        technicalCode: 'NON_JSON_REST_RESPONSE',
       };
     }
 
-    const client = getSupabaseClient();
-    const { error, status: queryStatus } = await client.from('app_settings').select('key').limit(1);
-    if (error) {
+    const authRes = await fetch(`${url}/auth/v1/settings`, {
+      method: 'GET',
+      headers: {
+        apikey: serviceRoleKey,
+      },
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    const authContentType = authRes.headers.get('content-type') ?? undefined;
+
+    if (authRes.status === 401 || authRes.status === 403) {
+      return {
+        configured: true,
+        connected: false,
+        errorCode: 'AUTH_INVALID',
+      };
+    }
+
+    if (!authRes.ok) {
       const mapped = mapSupabaseError({
-        ...error,
-        status: (error as { status?: number }).status ?? queryStatus,
+        status: authRes.status,
+        message: `Supabase Auth health HTTP ${authRes.status}`,
       });
       return {
         configured: true,
         connected: false,
-        restStatus: restRes.status,
-        ...(restContentType ? { restContentType } : {}),
-        keyKind,
-        urlShape,
         errorCode: mapped.code,
-        ...(mapped.technicalCode ? { technicalCode: mapped.technicalCode } : {}),
       };
     }
+
+    if (authContentType && !authContentType.toLowerCase().includes('json')) {
+      return {
+        configured: true,
+        connected: false,
+        errorCode: 'CONNECTION_ERROR',
+      };
+    }
+
     return {
       configured: true,
       connected: true,
-      restStatus: restRes.status,
-      ...(restContentType ? { restContentType } : {}),
-      keyKind,
-      urlShape,
     };
   } catch (err) {
     const mapped = mapSupabaseError(err);
     return {
       configured: true,
       connected: false,
-      keyKind,
-      urlShape,
       errorCode: mapped.code,
-      ...(mapped.technicalCode ? { technicalCode: mapped.technicalCode } : {}),
     };
   }
 }

@@ -14,48 +14,176 @@ import type {
   ViewType,
 } from '@genset/contracts';
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+const metaEnv = (import.meta as { env?: Record<string, string | undefined> }).env ?? {};
+const API_BASE_URL = (metaEnv.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+
+export interface ApiAuthHandlers {
+  getAccessToken: () => Promise<string | null>;
+  refreshAccessToken: () => Promise<string | null>;
+  onSessionExpired?: (message?: string) => Promise<void> | void;
+}
+
+export interface ApiErrorOptions {
+  status: number;
+  code?: string;
+  issues?: unknown[];
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly issues?: unknown[];
+
+  constructor(message: string, options: ApiErrorOptions) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = options.status;
+    this.code = options.code;
+    this.issues = options.issues;
+  }
+}
+
+let authHandlers: ApiAuthHandlers | null = null;
+
+export function configureApiAuth(handlers: ApiAuthHandlers | null): void {
+  authHandlers = handlers;
+}
+
+export function resetApiAuthForTests(): void {
+  authHandlers = null;
+}
 
 function resolveApiUrl(url: string): string {
   if (/^https?:\/\//i.test(url)) return url;
   return `${API_BASE_URL}${url.startsWith('/') ? url : `/${url}`}`;
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(resolveApiUrl(url), {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-    ...init,
+function defaultMessageForStatus(status: number): string {
+  if (status === 401) return 'Sua sessão expirou. Faça login novamente para continuar.';
+  if (status === 403) return 'Você não tem permissão para acessar ou alterar este recurso.';
+  if (status === 404) return 'Recurso não encontrado ou indisponível para a sua conta.';
+  if (status === 422) return 'Os dados enviados não passaram na validação técnica.';
+  if (status === 503 || status === 504) {
+    return 'Serviço temporariamente indisponível. Verifique sua conexão ou tente novamente em instantes.';
+  }
+  return `Erro HTTP ${status}`;
+}
+
+async function parseErrorResponse(res: Response): Promise<ApiError> {
+  const text = await res.text();
+  let parsed: { code?: string; message?: string; issues?: unknown[] } | null = null;
+  try {
+    parsed = JSON.parse(text) as { code?: string; message?: string; issues?: unknown[] };
+  } catch {
+    parsed = null;
+  }
+
+  const message =
+    parsed?.message && parsed.message.trim().length > 0
+      ? parsed.message
+      : defaultMessageForStatus(res.status);
+
+  return new ApiError(message, {
+    status: res.status,
+    code: parsed?.code,
+    issues: parsed?.issues,
   });
-  if (!res.ok) {
-    const text = await res.text();
-    let parsed: { message?: string; issues?: unknown[] } | null = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
+}
+
+interface FetchWithAuthOptions extends RequestInit {
+  skipAuth?: boolean;
+}
+
+async function executeFetch(url: string, options: FetchWithAuthOptions = {}): Promise<Response> {
+  const { skipAuth = false, headers: rawHeaders, ...rest } = options;
+  const resolvedUrl = resolveApiUrl(url);
+
+  const buildHeaders = (token: string | null): Record<string, string> => {
+    const baseHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...((rawHeaders as Record<string, string> | undefined) ?? {}),
+    };
+    if (!skipAuth && token) {
+      baseHeaders.Authorization = `Bearer ${token}`;
     }
-    throw new Error(parsed?.message || `Erro HTTP ${res.status}`);
+    return baseHeaders;
+  };
+
+  let token: string | null = null;
+  if (!skipAuth && authHandlers) {
+    token = await authHandlers.getAccessToken();
+    if (!token) {
+      token = await authHandlers.refreshAccessToken();
+    }
+    if (!token) {
+      const msg = 'Sua sessão expirou ou não está ativa. Faça login novamente.';
+      await authHandlers.onSessionExpired?.(msg);
+      throw new ApiError(msg, { status: 401, code: 'UNAUTHORIZED' });
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(resolvedUrl, {
+      ...rest,
+      headers: buildHeaders(token),
+    });
+  } catch {
+    throw new ApiError(
+      'Não foi possível conectar ao servidor da API. Verifique sua conexão e tente novamente.',
+      { status: 503, code: 'NETWORK_ERROR' },
+    );
+  }
+
+  if (res.status === 401 && !skipAuth && authHandlers) {
+    const refreshedToken = await authHandlers.refreshAccessToken();
+    if (!refreshedToken) {
+      const msg = 'Sua sessão expirou. Faça login novamente para continuar.';
+      await authHandlers.onSessionExpired?.(msg);
+      throw new ApiError(msg, { status: 401, code: 'UNAUTHORIZED' });
+    }
+
+    let retryRes: Response;
+    try {
+      retryRes = await fetch(resolvedUrl, {
+        ...rest,
+        headers: buildHeaders(refreshedToken),
+      });
+    } catch {
+      throw new ApiError(
+        'Não foi possível conectar ao servidor da API. Verifique sua conexão e tente novamente.',
+        { status: 503, code: 'NETWORK_ERROR' },
+      );
+    }
+
+    if (retryRes.status === 401) {
+      const msg = 'Sua sessão expirou. Faça login novamente para continuar.';
+      await authHandlers.onSessionExpired?.(msg);
+      throw new ApiError(msg, { status: 401, code: 'UNAUTHORIZED' });
+    }
+
+    return retryRes;
+  }
+
+  return res;
+}
+
+async function requestJson<T>(url: string, options?: FetchWithAuthOptions): Promise<T> {
+  const res = await executeFetch(url, options);
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
   }
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
 
 async function downloadBinary(url: string, body: unknown, fallbackFilename: string): Promise<void> {
-  const res = await fetch(resolveApiUrl(url), {
+  const res = await executeFetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    const text = await res.text();
-    let msg = `Erro HTTP ${res.status}`;
-    try {
-      const parsed = JSON.parse(text) as { message?: string };
-      if (parsed.message) msg = parsed.message;
-    } catch {
-      // ignore
-    }
-    throw new Error(msg);
+    throw await parseErrorResponse(res);
   }
   const blob = await res.blob();
   const objUrl = URL.createObjectURL(blob);
@@ -68,6 +196,15 @@ async function downloadBinary(url: string, body: unknown, fallbackFilename: stri
   URL.revokeObjectURL(objUrl);
 }
 
+export interface HealthResponse {
+  status: string;
+  database?: {
+    provider: string;
+    configured: boolean;
+    connected: boolean;
+  };
+}
+
 export interface DashboardData {
   totalProjects: number;
   totalParts: number;
@@ -76,6 +213,8 @@ export interface DashboardData {
 }
 
 export const api = {
+  getHealth: () => requestJson<HealthResponse>('/api/health', { skipAuth: true }),
+
   getDashboard: () => requestJson<DashboardData>('/api/dashboard'),
 
   listProjects: (search?: string) =>

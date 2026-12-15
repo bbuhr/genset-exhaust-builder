@@ -1,18 +1,82 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import test from 'node:test';
-import { createApiApp, createRepositories, createServices } from './app.ts';
+import {
+  createApiApp,
+  createRepositories,
+  createServices,
+  type AuthenticatedUser,
+} from './app.ts';
+import { PersistenceError } from './database/errors.ts';
 import { resetSupabaseClient } from './database/supabase.ts';
 import { ensureInitialSeedData } from './services/seed.service.ts';
-import { createInMemorySupabaseClient } from './test-helpers/inMemorySupabase.ts';
+import {
+  createInMemorySupabaseClient,
+  InMemorySupabaseDatabase,
+} from './test-helpers/inMemorySupabase.ts';
 
-test('API: Dashboard, CRUD Projetos/Peças/Pranchas/BOM, Catálogos, Cálculo CAD e Exportações DXF/PDF/XLSX/DWG', async () => {
-  const { client, db } = createInMemorySupabaseClient();
-  const repos = createRepositories(() => client);
-  await ensureInitialSeedData(repos);
-  const services = createServices(repos);
+const USER_A: AuthenticatedUser = {
+  id: '11111111-1111-4111-8111-111111111111',
+  email: 'usera@escapecad.test',
+  role: 'authenticated',
+};
+
+const USER_B: AuthenticatedUser = {
+  id: '22222222-2222-4222-8222-222222222222',
+  email: 'userb@escapecad.test',
+  role: 'authenticated',
+};
+
+function createTestAuthHarness(db: InMemorySupabaseDatabase) {
+  const tokenMap = new Map<string, AuthenticatedUser>([
+    ['token-user-a', USER_A],
+    ['token-user-b', USER_B],
+  ]);
+
+  const verifyAccessToken = async (token: string): Promise<AuthenticatedUser> => {
+    if (token === 'expired-token' || token === 'revoked-token') {
+      throw new PersistenceError(
+        'UNAUTHORIZED',
+        401,
+        'Token de autenticação inválido ou expirado.',
+        'UNAUTHORIZED',
+      );
+    }
+    if (token === 'crash-token') {
+      throw new Error('Unexpected verifier failure with secret Bearer should-not-leak');
+    }
+    const user = tokenMap.get(token);
+    if (!user) {
+      throw new PersistenceError(
+        'UNAUTHORIZED',
+        401,
+        'Token de autenticação inválido ou expirado.',
+        'UNAUTHORIZED',
+      );
+    }
+    return user;
+  };
+
+  const createRequestServices = (auth: { user: AuthenticatedUser; accessToken: string }) => {
+    const { client } = createInMemorySupabaseClient(db, { rlsUserId: auth.user.id });
+    const repos = createRepositories(() => client, { userId: auth.user.id });
+    return createServices(repos);
+  };
+
+  return { verifyAccessToken, createRequestServices };
+}
+
+test('API: Dashboard, CRUD Projetos/Peças/Pranchas/BOM, Catálogos, Cálculo CAD e Exportações DXF/PDF/XLSX/DWG (autenticado)', async () => {
+  const db = new InMemorySupabaseDatabase();
+  // Seed dos dados globais da biblioteca (user_id = NULL) + projeto legado sem dono (user_id = NULL)
+  const { client: adminMockClient } = createInMemorySupabaseClient(db);
+  await ensureInitialSeedData(createRepositories(() => adminMockClient));
+
+  const { verifyAccessToken, createRequestServices } = createTestAuthHarness(db);
   const app = createApiApp({
     mountRoot: false,
-    services,
+    verifyAccessToken,
+    createRequestServices,
     healthCheck: async () => ({ configured: true, connected: true }),
   });
 
@@ -21,53 +85,69 @@ test('API: Dashboard, CRUD Projetos/Peças/Pranchas/BOM, Catálogos, Cálculo CA
   assert.ok(addr && typeof addr === 'object');
   const base = `http://127.0.0.1:${addr.port}/api`;
   const netlifyBase = `http://127.0.0.1:${addr.port}/.netlify/functions/api`;
+  const authHeaderA = { Authorization: 'Bearer token-user-a' };
 
   try {
-    const health = (await (await fetch(`${base}/health`)).json()) as {
-      status: string;
-      database: { provider: string; configured: boolean; connected: boolean };
-    };
-    assert.equal(health.status, 'ok');
-    assert.equal(health.database.provider, 'supabase');
-    assert.equal(health.database.connected, true);
+    // /health permanece pública e limitada a campos operacionais
+    const healthRes = await fetch(`${base}/health`);
+    assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as Record<string, unknown>;
+    assert.deepEqual(health, {
+      status: 'ok',
+      database: {
+        provider: 'supabase',
+        configured: true,
+        connected: true,
+      },
+    });
 
-    const dashRes = await fetch(`${base}/dashboard`);
+    // Usuário A inicia com 0 projetos próprios (projeto legado ID 1 permanece isolado)
+    const dashRes = await fetch(`${base}/dashboard`, { headers: authHeaderA });
     assert.equal(dashRes.status, 200);
     const dash = (await dashRes.json()) as { totalProjects: number; totalParts: number };
-    assert.equal(dash.totalProjects, 1);
-    assert.equal(dash.totalParts, 6);
+    assert.equal(dash.totalProjects, 0);
+    assert.equal(dash.totalParts, 0);
 
     const createRes = await fetch(`${base}/projects`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...authHeaderA, 'Content-Type': 'application/json' },
       body: JSON.stringify({ code: 'TST-100', name: 'Projeto API Teste', client: 'Cliente X' }),
     });
     assert.equal(createRes.status, 201);
     const proj = (await createRes.json()) as { id: number; code: string };
 
-    const dupRes = await fetch(`${base}/projects/${proj.id}/duplicate`, { method: 'POST' });
+    const dupRes = await fetch(`${base}/projects/${proj.id}/duplicate`, {
+      method: 'POST',
+      headers: authHeaderA,
+    });
     assert.equal(dupRes.status, 201);
     const dupProj = (await dupRes.json()) as { id: number; code: string };
     assert.equal(dupProj.code, 'TST-100-COPIA');
 
-    // XLSX export
+    // XLSX export do próprio projeto
     const xlsxRes = await fetch(`${base}/export/xlsx`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...authHeaderA, 'Content-Type': 'application/json' },
       body: JSON.stringify({ projectId: proj.id }),
     });
     assert.equal(xlsxRes.status, 200);
     assert.ok((await xlsxRes.arrayBuffer()).byteLength > 1000);
 
-    const del1 = await fetch(`${base}/projects/${proj.id}`, { method: 'DELETE' });
-    const del2 = await fetch(`${base}/projects/${dupProj.id}`, { method: 'DELETE' });
+    const del1 = await fetch(`${base}/projects/${proj.id}`, {
+      method: 'DELETE',
+      headers: authHeaderA,
+    });
+    const del2 = await fetch(`${base}/projects/${dupProj.id}`, {
+      method: 'DELETE',
+      headers: authHeaderA,
+    });
     assert.equal(del1.status, 204);
     assert.equal(del2.status, 204);
 
     // Exportação DXF de peça
     const dxfRes = await fetch(`${base}/export/dxf`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...authHeaderA, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: 'part',
         view: 'FRONT',
@@ -87,7 +167,7 @@ test('API: Dashboard, CRUD Projetos/Peças/Pranchas/BOM, Catálogos, Cálculo CA
     // Exportação PDF de peça
     const pdfRes = await fetch(`${base}/export/pdf`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...authHeaderA, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: 'part',
         view: 'FRONT',
@@ -106,7 +186,7 @@ test('API: Dashboard, CRUD Projetos/Peças/Pranchas/BOM, Catálogos, Cálculo CA
     // DWG retorna 422 honesto quando não há ODAFileConverter
     const dwgRes = await fetch(`${base}/export/dwg`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...authHeaderA, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: 'part',
         view: 'FRONT',
@@ -125,7 +205,7 @@ test('API: Dashboard, CRUD Projetos/Peças/Pranchas/BOM, Catálogos, Cálculo CA
 
     // Tratamento de falha de persistência -> 503 sem expor detalhes internos
     db.failNextOnTable = { table: 'projects', error: { code: 'ECONNREFUSED', message: 'secret detail' } };
-    const failRes = await fetch(`${base}/projects`);
+    const failRes = await fetch(`${base}/projects`, { headers: authHeaderA });
     assert.equal(failRes.status, 503);
     const failJson = (await failRes.json()) as { code: string; message: string };
     assert.equal(failJson.code, 'CONNECTION_ERROR');
@@ -146,11 +226,544 @@ test('API: Dashboard, CRUD Projetos/Peças/Pranchas/BOM, Catálogos, Cálculo CA
   }
 });
 
-test('API sem credenciais Supabase: retorna 503 CONFIG_MISSING explícito (sem fallback silencioso para SQLite)', async () => {
+test('API Auth: todas as rotas de domínio exigem JWT válido (401 ausente/inválido/expirado/revogado, 500 apenas em erro interno)', async () => {
+  const db = new InMemorySupabaseDatabase();
+  const { verifyAccessToken, createRequestServices } = createTestAuthHarness(db);
+  const app = createApiApp({
+    mountRoot: false,
+    verifyAccessToken,
+    createRequestServices,
+    healthCheck: async () => ({ configured: true, connected: true }),
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}/api`;
+  const netlifyBase = `http://127.0.0.1:${addr.port}/.netlify/functions/api`;
+
+  try {
+    const protectedEndpoints: { method: string; path: string; body?: unknown }[] = [
+      { method: 'GET', path: '/dashboard' },
+      { method: 'GET', path: '/projects' },
+      { method: 'POST', path: '/projects', body: { code: 'X', name: 'Y' } },
+      { method: 'PUT', path: '/projects/1', body: { name: 'Z' } },
+      { method: 'POST', path: '/projects/1/duplicate' },
+      { method: 'DELETE', path: '/projects/1' },
+      { method: 'GET', path: '/projects/1/parts' },
+      { method: 'POST', path: '/projects/1/parts', body: {} },
+      { method: 'PUT', path: '/parts/1', body: {} },
+      { method: 'DELETE', path: '/parts/1' },
+      { method: 'POST', path: '/geometry/calculate', body: {} },
+      { method: 'GET', path: '/projects/1/sheets' },
+      { method: 'POST', path: '/projects/1/sheets', body: {} },
+      { method: 'PUT', path: '/sheets/1', body: {} },
+      { method: 'DELETE', path: '/sheets/1' },
+      { method: 'GET', path: '/projects/1/bom' },
+      { method: 'POST', path: '/projects/1/bom', body: {} },
+      { method: 'DELETE', path: '/bom/1' },
+      { method: 'GET', path: '/library/bend-radii' },
+      { method: 'POST', path: '/library/bend-radii', body: {} },
+      { method: 'DELETE', path: '/library/bend-radii/1' },
+      { method: 'GET', path: '/library/materials' },
+      { method: 'POST', path: '/library/materials', body: {} },
+      { method: 'DELETE', path: '/library/materials/1' },
+      { method: 'GET', path: '/library/templates' },
+      { method: 'POST', path: '/library/templates', body: {} },
+      { method: 'DELETE', path: '/library/templates/1' },
+      { method: 'GET', path: '/settings' },
+      { method: 'PUT', path: '/settings', body: {} },
+      { method: 'POST', path: '/export/dxf', body: {} },
+      { method: 'POST', path: '/export/pdf', body: {} },
+      { method: 'POST', path: '/export/dwg', body: {} },
+      { method: 'POST', path: '/export/xlsx', body: {} },
+    ];
+
+    for (const ep of protectedEndpoints) {
+      const res = await fetch(`${base}${ep.path}`, {
+        method: ep.method,
+        headers: ep.body ? { 'Content-Type': 'application/json' } : undefined,
+        body: ep.body ? JSON.stringify(ep.body) : undefined,
+      });
+      assert.equal(res.status, 401, `Esperado 401 sem token em ${ep.method} ${ep.path}`);
+      const json = (await res.json()) as { code: string };
+      assert.equal(json.code, 'UNAUTHORIZED');
+    }
+
+    // Também bloqueia no prefixo Netlify Functions
+    const netlifyNoAuth = await fetch(`${netlifyBase}/projects`);
+    assert.equal(netlifyNoAuth.status, 401);
+
+    // Formatos inválidos de header Authorization -> 401
+    for (const badAuth of ['Basic abc', 'Bearer', 'Bearer   ', 'Token abc']) {
+      const r = await fetch(`${base}/projects`, { headers: { Authorization: badAuth } });
+      assert.equal(r.status, 401);
+    }
+
+    // Token inválido, expirado, revogado -> 401
+    for (const badToken of ['invalid-jwt', 'expired-token', 'revoked-token']) {
+      const r = await fetch(`${base}/projects`, {
+        headers: { Authorization: `Bearer ${badToken}` },
+      });
+      assert.equal(r.status, 401);
+      const body = (await r.json()) as { code: string; message: string };
+      assert.equal(body.code, 'UNAUTHORIZED');
+      assert.ok(!body.message.includes(badToken));
+    }
+
+    // Falha interna inesperada na validação -> 500 sanitizado
+    const crashRes = await fetch(`${base}/projects`, {
+      headers: { Authorization: 'Bearer crash-token' },
+    });
+    assert.equal(crashRes.status, 500);
+    const crashBody = (await crashRes.json()) as { message: string };
+    assert.ok(!crashBody.message.includes('should-not-leak'));
+
+    // Identidade spoofada enviada pelo cliente (body/headers) é ignorada
+    const spoofRes = await fetch(`${base}/projects`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-user-a',
+        'Content-Type': 'application/json',
+        'x-user-id': USER_B.id,
+      },
+      body: JSON.stringify({
+        user_id: USER_B.id,
+        userId: USER_B.id,
+        code: 'SPOOF-CHECK',
+        name: 'Projeto Usuário A',
+      }),
+    });
+    assert.equal(spoofRes.status, 201);
+    const storedProj = db.tables.projects.rows.find((r) => r.code === 'SPOOF-CHECK');
+    assert.equal(storedProj?.user_id, USER_A.id);
+  } finally {
+    server.close();
+  }
+});
+
+test('API Isolamento: usuários A e B, dados legados (ID 1), bibliotecas híbridas, configurações e exportações', async () => {
+  const db = new InMemorySupabaseDatabase();
+  const { client: seedClient } = createInMemorySupabaseClient(db);
+  await ensureInitialSeedData(createRepositories(() => seedClient));
+
+  const { verifyAccessToken, createRequestServices } = createTestAuthHarness(db);
+  const app = createApiApp({
+    mountRoot: false,
+    verifyAccessToken,
+    createRequestServices,
+    healthCheck: async () => ({ configured: true, connected: true }),
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}/api`;
+  const headersA = { Authorization: 'Bearer token-user-a', 'Content-Type': 'application/json' };
+  const headersB = { Authorization: 'Bearer token-user-b', 'Content-Type': 'application/json' };
+
+  try {
+    // 1. Usuário A cria projeto, peça, prancha, BOM, configurações e itens privados de biblioteca
+    const projARes = await fetch(`${base}/projects`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ code: 'PROJ-A', name: 'Projeto A', client: 'Cliente A' }),
+    });
+    assert.equal(projARes.status, 201);
+    const projA = (await projARes.json()) as { id: number };
+
+    const partARes = await fetch(`${base}/projects/${projA.id}/parts`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        partNumber: 'PA-01',
+        name: 'Tubo A',
+        parameters: {
+          category: 'straight',
+          lengthMm: 1000,
+          startEnd: { endType: 'flange' },
+          endEnd: { endType: 'plain' },
+        },
+      }),
+    });
+    assert.equal(partARes.status, 201);
+    const partA = (await partARes.json()) as { id: number };
+
+    const sheetARes = await fetch(`${base}/projects/${projA.id}/sheets`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        name: 'Prancha A',
+        partIds: [partA.id],
+        titleBlock: {
+          company: 'A',
+          client: 'CA',
+          project: 'PROJ-A',
+          description: 'Desc',
+          author: 'A',
+          reviewer: 'A',
+          date: '2026-12-14',
+          scale: 'AUTO',
+          sheetNumber: '01/01',
+          revision: '00',
+        },
+      }),
+    });
+    assert.equal(sheetARes.status, 201);
+    const sheetA = (await sheetARes.json()) as { id: number };
+
+    const bomARes = await fetch(`${base}/projects/${projA.id}/bom`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        partId: partA.id,
+        code: 'JNT-A',
+        description: 'Junta A',
+        quantity: 2,
+      }),
+    });
+    assert.equal(bomARes.status, 201);
+    const bomA = (await bomARes.json()) as { id: number };
+
+    // Usuário B cria seu próprio projeto para validar tentativa de vínculo cruzado
+    const projBRes = await fetch(`${base}/projects`, {
+      method: 'POST',
+      headers: headersB,
+      body: JSON.stringify({ code: 'PROJ-B', name: 'Projeto B', client: 'Cliente B' }),
+    });
+    assert.equal(projBRes.status, 201);
+    const projB = (await projBRes.json()) as { id: number };
+
+    // 2. Usuário B não consulta nem manipula recursos do Usuário A nem o projeto legado ID 1
+    const listB = (await (await fetch(`${base}/projects`, { headers: headersB })).json()) as {
+      id: number;
+    }[];
+    assert.deepEqual(
+      listB.map((p) => p.id),
+      [projB.id],
+    );
+
+    const dashB = (await (await fetch(`${base}/dashboard`, { headers: headersB })).json()) as {
+      totalProjects: number;
+      totalParts: number;
+      totalSheets: number;
+    };
+    assert.equal(dashB.totalProjects, 1);
+    assert.equal(dashB.totalParts, 0);
+    assert.equal(dashB.totalSheets, 0);
+
+    for (const targetProjectId of [1, projA.id]) {
+      assert.equal(
+        (await fetch(`${base}/projects/${targetProjectId}`, { method: 'PUT', headers: headersB, body: JSON.stringify({ name: 'Hack' }) })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/projects/${targetProjectId}/duplicate`, { method: 'POST', headers: headersB })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/projects/${targetProjectId}`, { method: 'DELETE', headers: headersB })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/projects/${targetProjectId}/parts`, { headers: headersB })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/projects/${targetProjectId}/parts`, { method: 'POST', headers: headersB, body: JSON.stringify({ partNumber: 'X', name: 'X', parameters: { category: 'straight', lengthMm: 500, startEnd: { endType: 'plain' }, endEnd: { endType: 'plain' } } }) })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/projects/${targetProjectId}/sheets`, { headers: headersB })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/projects/${targetProjectId}/bom`, { headers: headersB })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/export/dxf`, { method: 'POST', headers: headersB, body: JSON.stringify({ mode: 'sheet', projectId: targetProjectId }) })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/export/pdf`, { method: 'POST', headers: headersB, body: JSON.stringify({ mode: 'sheet', projectId: targetProjectId }) })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/export/dwg`, { method: 'POST', headers: headersB, body: JSON.stringify({ mode: 'sheet', projectId: targetProjectId }) })).status,
+        404,
+      );
+      assert.equal(
+        (await fetch(`${base}/export/xlsx`, { method: 'POST', headers: headersB, body: JSON.stringify({ projectId: targetProjectId }) })).status,
+        404,
+      );
+    }
+
+    // Usuário B não altera nem exclui peça, prancha ou BOM do Usuário A
+    assert.equal(
+      (await fetch(`${base}/parts/${partA.id}`, { method: 'PUT', headers: headersB, body: JSON.stringify({ name: 'Hack' }) })).status,
+      404,
+    );
+    assert.equal((await fetch(`${base}/parts/${partA.id}`, { method: 'DELETE', headers: headersB })).status, 404);
+    assert.equal(
+      (await fetch(`${base}/sheets/${sheetA.id}`, { method: 'PUT', headers: headersB, body: JSON.stringify({ name: 'Hack' }) })).status,
+      404,
+    );
+    assert.equal((await fetch(`${base}/sheets/${sheetA.id}`, { method: 'DELETE', headers: headersB })).status, 404);
+    assert.equal((await fetch(`${base}/bom/${bomA.id}`, { method: 'DELETE', headers: headersB })).status, 404);
+
+    // Usuário B não vincula peça de A em prancha ou BOM de B
+    assert.equal(
+      (
+        await fetch(`${base}/projects/${projB.id}/sheets`, {
+          method: 'POST',
+          headers: headersB,
+          body: JSON.stringify({
+            name: 'Prancha Cruzada',
+            partIds: [partA.id],
+            titleBlock: {
+              company: 'B',
+              client: 'CB',
+              project: 'PROJ-B',
+              description: 'Desc',
+              author: 'B',
+              reviewer: 'B',
+              date: '2026-12-14',
+              scale: 'AUTO',
+              sheetNumber: '01/01',
+              revision: '00',
+            },
+          }),
+        })
+      ).status,
+      404,
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/projects/${projB.id}/bom`, {
+          method: 'POST',
+          headers: headersB,
+          body: JSON.stringify({ partId: partA.id, code: 'X', description: 'Y' }),
+        })
+      ).status,
+      404,
+    );
+
+    // 3. Configurações isoladas por usuário e preservação do registro legado
+    const settingsA0 = (await (await fetch(`${base}/settings`, { headers: headersA })).json()) as {
+      companyName: string;
+    };
+    const updateARes = await fetch(`${base}/settings`, {
+      method: 'PUT',
+      headers: headersA,
+      body: JSON.stringify({ ...settingsA0, companyName: 'Empresa Usuário A' }),
+    });
+    assert.equal(updateARes.status, 200);
+
+    const settingsB = (await (await fetch(`${base}/settings`, { headers: headersB })).json()) as {
+      companyName: string;
+    };
+    assert.notEqual(settingsB.companyName, 'Empresa Usuário A');
+    const legacySettings = db.tables.app_settings.rows.find((r) => r.user_id == null);
+    assert.ok(legacySettings);
+    assert.notEqual((legacySettings.value_json as { companyName?: string }).companyName, 'Empresa Usuário A');
+
+    // 4. Bibliotecas híbridas: globais consultáveis, globais imutáveis (403), privadas isoladas
+    const presetsA = (await (await fetch(`${base}/library/bend-radii`, { headers: headersA })).json()) as {
+      id: number;
+      name: string;
+    }[];
+    assert.equal(presetsA.length, 3);
+    const globalPresetId = presetsA[0].id;
+    assert.equal(
+      (await fetch(`${base}/library/bend-radii/${globalPresetId}`, { method: 'DELETE', headers: headersA })).status,
+      403,
+    );
+
+    const matsA = (await (await fetch(`${base}/library/materials`, { headers: headersA })).json()) as {
+      id: number;
+    }[];
+    assert.equal(matsA.length, 5);
+    assert.equal(
+      (await fetch(`${base}/library/materials/${matsA[0].id}`, { method: 'DELETE', headers: headersA })).status,
+      403,
+    );
+
+    const tplsA = (await (await fetch(`${base}/library/templates`, { headers: headersA })).json()) as {
+      id: number;
+    }[];
+    assert.equal(tplsA.length, 3);
+    assert.equal(
+      (await fetch(`${base}/library/templates/${tplsA[0].id}`, { method: 'DELETE', headers: headersA })).status,
+      403,
+    );
+
+    // Privados do usuário A: A vê e exclui; B não vê nem exclui
+    const privPresetRes = await fetch(`${base}/library/bend-radii`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ name: 'Raio Privado A', radiusMm: 310 }),
+    });
+    assert.equal(privPresetRes.status, 201);
+    const privPreset = (await privPresetRes.json()) as { id: number };
+
+    const presetsB = (await (await fetch(`${base}/library/bend-radii`, { headers: headersB })).json()) as {
+      id: number;
+    }[];
+    assert.equal(presetsB.length, 3);
+    assert.equal(
+      (await fetch(`${base}/library/bend-radii/${privPreset.id}`, { method: 'DELETE', headers: headersB })).status,
+      404,
+    );
+    assert.equal(
+      (await fetch(`${base}/library/bend-radii/${privPreset.id}`, { method: 'DELETE', headers: headersA })).status,
+      204,
+    );
+
+    // Projeto legado ID 1 permanece intocado e sem proprietário
+    const legacyProj = db.tables.projects.rows.find((p) => Number(p.id) === 1);
+    assert.ok(legacyProj);
+    assert.equal(legacyProj.user_id ?? null, null);
+  } finally {
+    server.close();
+  }
+});
+
+test('API Concorrência e Cliente Por Requisição: requisições simultâneas não vazam contexto nem usam service_role', async () => {
+  // Servidor HTTP efêmero simulando Supabase Auth (/auth/v1/user) e PostgREST (/rest/v1/*)
+  // para validar o fluxo real sem mocks de createRequestServices.
+  const recordedAuthHeaders: { path: string; apikey: string | undefined; authorization: string | undefined }[] = [];
+
+  const mockSupabaseServer = http.createServer((req, res) => {
+    const url = req.url ?? '';
+    const apikey = typeof req.headers.apikey === 'string' ? req.headers.apikey : undefined;
+    const authorization =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+
+    recordedAuthHeaders.push({ path: url, apikey, authorization });
+
+    if (url.startsWith('/auth/v1/user')) {
+      if (authorization === 'Bearer jwt-user-a') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: USER_A.id, email: USER_A.email, role: 'authenticated' }));
+        return;
+      }
+      if (authorization === 'Bearer jwt-user-b') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: USER_B.id, email: USER_B.email, role: 'authenticated' }));
+        return;
+      }
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'invalid token' }));
+      return;
+    }
+
+    if (url.startsWith('/rest/v1/projects')) {
+      // Simula delay diferente para forçar interleaving concorrente
+      const isA = authorization === 'Bearer jwt-user-a';
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify([
+            {
+              id: isA ? 101 : 202,
+              code: isA ? 'ONLY-A' : 'ONLY-B',
+              name: isA ? 'Projeto Exclusivo A' : 'Projeto Exclusivo B',
+              client: '',
+              description: '',
+              status: 'em_elaboracao',
+              created_at: '2026-12-14T00:00:00.000Z',
+              updated_at: '2026-12-14T00:00:00.000Z',
+            },
+          ]),
+        );
+      }, isA ? 25 : 5);
+      return;
+    }
+
+    if (url.startsWith('/rest/v1/parts')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([]));
+      return;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify([]));
+  });
+
+  await new Promise<void>((resolve) => mockSupabaseServer.listen(0, '127.0.0.1', () => resolve()));
+  const sbAddr = mockSupabaseServer.address();
+  assert.ok(sbAddr && typeof sbAddr === 'object');
+
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+
+  process.env.SUPABASE_URL = `http://127.0.0.1:${sbAddr.port}`;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'secret-service-role-key-for-auth-verify-only';
+  process.env.SUPABASE_ANON_KEY = 'public-anon-key-for-user-rls';
+  resetSupabaseClient();
+
+  const app = createApiApp({ mountRoot: false });
+  const apiServer = app.listen(0);
+  const apiAddr = apiServer.address();
+  assert.ok(apiAddr && typeof apiAddr === 'object');
+  const base = `http://127.0.0.1:${apiAddr.port}/api`;
+
+  try {
+    const requests = Array.from({ length: 10 }, (_, idx) => {
+      const isA = idx % 2 === 0;
+      const token = isA ? 'jwt-user-a' : 'jwt-user-b';
+      const expectedCode = isA ? 'ONLY-A' : 'ONLY-B';
+      return fetch(`${base}/projects`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }).then(async (r) => ({
+        status: r.status,
+        expectedCode,
+        data: (await r.json()) as { code: string }[],
+      }));
+    });
+
+    const results = await Promise.all(requests);
+    for (const item of results) {
+      assert.equal(item.status, 200);
+      assert.equal(item.data.length, 1);
+      assert.equal(item.data[0].code, item.expectedCode);
+    }
+
+    // Confirma que PostgREST (/rest/v1/*) recebeu APENAS anon key + JWT do usuário, nunca service_role
+    const restCalls = recordedAuthHeaders.filter((h) => h.path.startsWith('/rest/v1/'));
+    assert.ok(restCalls.length >= 20);
+    for (const call of restCalls) {
+      assert.equal(call.apikey, 'public-anon-key-for-user-rls');
+      assert.notEqual(call.apikey, 'secret-service-role-key-for-auth-verify-only');
+      assert.ok(
+        call.authorization === 'Bearer jwt-user-a' || call.authorization === 'Bearer jwt-user-b',
+      );
+      assert.ok(!call.authorization?.includes('secret-service-role'));
+    }
+  } finally {
+    apiServer.close();
+    mockSupabaseServer.close();
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevService === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevService;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
+    resetSupabaseClient();
+  }
+});
+
+test('API sem credenciais Supabase: /health retorna configured=false, sem token retorna 401 e com token retorna 503 CONFIG_MISSING', async () => {
   const prevUrl = process.env.SUPABASE_URL;
   const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevPub = process.env.SUPABASE_PUBLISHABLE_KEY;
   delete process.env.SUPABASE_URL;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_ANON_KEY;
+  delete process.env.SUPABASE_PUBLISHABLE_KEY;
   resetSupabaseClient();
 
   const app = createApiApp({ mountRoot: false });
@@ -166,7 +779,12 @@ test('API sem credenciais Supabase: retorna 503 CONFIG_MISSING explícito (sem f
     assert.equal(health.database.configured, false);
     assert.equal(health.database.connected, false);
 
-    const dashRes = await fetch(`${base}/dashboard`);
+    const noTokenRes = await fetch(`${base}/dashboard`);
+    assert.equal(noTokenRes.status, 401);
+
+    const dashRes = await fetch(`${base}/dashboard`, {
+      headers: { Authorization: 'Bearer some-jwt-token' },
+    });
     assert.equal(dashRes.status, 503);
     const body = (await dashRes.json()) as { code: string };
     assert.equal(body.code, 'CONFIG_MISSING');
@@ -174,6 +792,264 @@ test('API sem credenciais Supabase: retorna 503 CONFIG_MISSING explícito (sem f
     server.close();
     if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
     if (prevKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    if (prevAnon !== undefined) process.env.SUPABASE_ANON_KEY = prevAnon;
+    if (prevPub !== undefined) process.env.SUPABASE_PUBLISHABLE_KEY = prevPub;
+    resetSupabaseClient();
+  }
+});
+
+test('API CORS: política restritiva (origem autorizada, não autorizada, ausência de Origin, múltiplas origens, preflight e produção sem CORS_ORIGIN)', async () => {
+  const prevCorsOrigin = process.env.CORS_ORIGIN;
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevNetlify = process.env.NETLIFY;
+  const prevContext = process.env.CONTEXT;
+
+  const db = new InMemorySupabaseDatabase();
+  const { verifyAccessToken, createRequestServices } = createTestAuthHarness(db);
+  const app = createApiApp({
+    mountRoot: false,
+    verifyAccessToken,
+    createRequestServices,
+    healthCheck: async () => ({ configured: true, connected: true }),
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}/api`;
+
+  try {
+    // 1. Múltiplas origens autorizadas e normalização de barra final
+    process.env.NODE_ENV = 'production';
+    process.env.CORS_ORIGIN = 'https://usuario.github.io/, https://app.escapecad.com';
+
+    const allowedRes1 = await fetch(`${base}/health`, {
+      headers: { Origin: 'https://usuario.github.io' },
+    });
+    assert.equal(allowedRes1.status, 200);
+    assert.equal(allowedRes1.headers.get('access-control-allow-origin'), 'https://usuario.github.io');
+    assert.equal(allowedRes1.headers.get('vary'), 'Origin');
+
+    const allowedRes2 = await fetch(`${base}/health`, {
+      headers: { Origin: 'https://app.escapecad.com' },
+    });
+    assert.equal(allowedRes2.status, 200);
+    assert.equal(allowedRes2.headers.get('access-control-allow-origin'), 'https://app.escapecad.com');
+    assert.equal(allowedRes2.headers.get('vary'), 'Origin');
+
+    // 2. Origem não autorizada: NÃO devolve Access-Control-Allow-Origin e NÃO substitui por allowed[0]
+    const deniedRes = await fetch(`${base}/health`, {
+      headers: { Origin: 'https://malicioso.example.com' },
+    });
+    assert.equal(deniedRes.status, 200);
+    assert.equal(deniedRes.headers.get('access-control-allow-origin'), null);
+    assert.equal(deniedRes.headers.get('vary'), 'Origin');
+
+    // 3. Ausência de Origin: NÃO devolve Access-Control-Allow-Origin e não bloqueia execução (CORS != Auth)
+    const noOriginHealth = await fetch(`${base}/health`);
+    assert.equal(noOriginHealth.status, 200);
+    assert.equal(noOriginHealth.headers.get('access-control-allow-origin'), null);
+
+    const noOriginNoToken = await fetch(`${base}/projects`);
+    assert.equal(noOriginNoToken.status, 401);
+    assert.equal(noOriginNoToken.headers.get('access-control-allow-origin'), null);
+
+    // Origem autorizada sem JWT continua recebendo 401 (CORS nunca substitui autenticação)
+    const allowedOriginNoToken = await fetch(`${base}/projects`, {
+      headers: { Origin: 'https://usuario.github.io' },
+    });
+    assert.equal(allowedOriginNoToken.status, 401);
+    assert.equal(
+      allowedOriginNoToken.headers.get('access-control-allow-origin'),
+      'https://usuario.github.io',
+    );
+
+    // 4. Preflight OPTIONS: autorizada recebe cabeçalhos CORS; não autorizada não recebe Allow-Origin
+    const preflightAllowed = await fetch(`${base}/projects`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://app.escapecad.com' },
+    });
+    assert.equal(preflightAllowed.status, 204);
+    assert.equal(
+      preflightAllowed.headers.get('access-control-allow-origin'),
+      'https://app.escapecad.com',
+    );
+    assert.ok(preflightAllowed.headers.get('access-control-allow-methods')?.includes('DELETE'));
+    assert.ok(preflightAllowed.headers.get('access-control-allow-headers')?.includes('Authorization'));
+
+    const preflightDenied = await fetch(`${base}/projects`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://invasor.example.com' },
+    });
+    assert.equal(preflightDenied.status, 204);
+    assert.equal(preflightDenied.headers.get('access-control-allow-origin'), null);
+
+    // 5. Produção sem CORS_ORIGIN ou com wildcard '*': não libera Access-Control-Allow-Origin
+    delete process.env.CORS_ORIGIN;
+    const prodUnset = await fetch(`${base}/health`, {
+      headers: { Origin: 'https://usuario.github.io' },
+    });
+    assert.equal(prodUnset.status, 200);
+    assert.equal(prodUnset.headers.get('access-control-allow-origin'), null);
+
+    process.env.CORS_ORIGIN = '*';
+    const prodWildcard = await fetch(`${base}/health`, {
+      headers: { Origin: 'https://usuario.github.io' },
+    });
+    assert.equal(prodWildcard.status, 200);
+    assert.equal(prodWildcard.headers.get('access-control-allow-origin'), null);
+
+    // 6. Desenvolvimento sem CORS_ORIGIN preserva funcionamento local com Origin
+    process.env.NODE_ENV = 'development';
+    delete process.env.CORS_ORIGIN;
+    const devOrigin = await fetch(`${base}/health`, {
+      headers: { Origin: 'http://localhost:5173' },
+    });
+    assert.equal(devOrigin.status, 200);
+    assert.equal(devOrigin.headers.get('access-control-allow-origin'), '*');
+  } finally {
+    server.close();
+    if (prevCorsOrigin === undefined) delete process.env.CORS_ORIGIN;
+    else process.env.CORS_ORIGIN = prevCorsOrigin;
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevNetlify === undefined) delete process.env.NETLIFY;
+    else process.env.NETLIFY = prevNetlify;
+    if (prevContext === undefined) delete process.env.CONTEXT;
+    else process.env.CONTEXT = prevContext;
+  }
+});
+
+test('API /health: verifica disponibilidade sem consultar app_settings via service_role e diferencia ausência de config vs indisponibilidade', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevPub = process.env.SUPABASE_PUBLISHABLE_KEY;
+
+  let mode: 'ok' | 'rest_down' | 'auth_401' | 'bad_html' = 'ok';
+  const probedPaths: string[] = [];
+
+  const mockSupabaseServer = http.createServer((req, res) => {
+    const reqUrl = req.url ?? '';
+    probedPaths.push(reqUrl);
+
+    if (reqUrl === '/rest/v1/' || reqUrl === '/rest/v1') {
+      if (mode === 'rest_down') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Database unavailable' }));
+        return;
+      }
+      if (mode === 'bad_html') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html>proxy error</html>');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/openapi+json' });
+      res.end(JSON.stringify({ openapi: '3.0.0' }));
+      return;
+    }
+
+    if (reqUrl === '/auth/v1/settings') {
+      if (mode === 'auth_401' || req.headers.apikey !== 'valid-service-role-key') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Invalid API key' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ disable_signup: false }));
+      return;
+    }
+
+    // Qualquer tentativa de consultar tabelas de domínio em /health deve falhar explicitamente
+    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ message: `Unexpected query path: ${reqUrl}` }));
+  });
+
+  await new Promise<void>((resolve) => mockSupabaseServer.listen(0, '127.0.0.1', () => resolve()));
+  const sbAddr = mockSupabaseServer.address();
+  assert.ok(sbAddr && typeof sbAddr === 'object');
+
+  const app = createApiApp({ mountRoot: false });
+  const apiServer = app.listen(0);
+  const apiAddr = apiServer.address();
+  assert.ok(apiAddr && typeof apiAddr === 'object');
+  const base = `http://127.0.0.1:${apiAddr.port}/api`;
+
+  try {
+    // 1. Configuração ausente
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.SUPABASE_ANON_KEY;
+    delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    resetSupabaseClient();
+
+    const missingRes = await fetch(`${base}/health`);
+    assert.equal(missingRes.status, 200);
+    assert.deepEqual(await missingRes.json(), {
+      status: 'ok',
+      database: { provider: 'supabase', configured: false, connected: false },
+    });
+
+    // 2. Conexão disponível sem tocar em tabelas de domínio (app_settings)
+    process.env.SUPABASE_URL = `http://127.0.0.1:${sbAddr.port}`;
+    process.env.SUPABASE_ANON_KEY = 'valid-anon-key';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'valid-service-role-key';
+    resetSupabaseClient();
+
+    mode = 'ok';
+    const okRes = await fetch(`${base}/health`);
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(await okRes.json(), {
+      status: 'ok',
+      database: { provider: 'supabase', configured: true, connected: true },
+    });
+    assert.ok(!probedPaths.some((p) => p.includes('app_settings')));
+
+    // 3. Indisponibilidade (REST 503, Auth 401, HTML inválido e rede indisponível)
+    mode = 'rest_down';
+    const downRes = await fetch(`${base}/health`);
+    assert.equal(downRes.status, 200);
+    assert.deepEqual(await downRes.json(), {
+      status: 'ok',
+      database: { provider: 'supabase', configured: true, connected: false },
+    });
+
+    mode = 'auth_401';
+    const authFailRes = await fetch(`${base}/health`);
+    assert.equal(authFailRes.status, 200);
+    assert.deepEqual(await authFailRes.json(), {
+      status: 'ok',
+      database: { provider: 'supabase', configured: true, connected: false },
+    });
+
+    mode = 'bad_html';
+    const htmlFailRes = await fetch(`${base}/health`);
+    assert.equal(htmlFailRes.status, 200);
+    assert.deepEqual(await htmlFailRes.json(), {
+      status: 'ok',
+      database: { provider: 'supabase', configured: true, connected: false },
+    });
+
+    await new Promise<void>((resolve) => mockSupabaseServer.close(() => resolve()));
+    const netFailRes = await fetch(`${base}/health`);
+    assert.equal(netFailRes.status, 200);
+    assert.deepEqual(await netFailRes.json(), {
+      status: 'ok',
+      database: { provider: 'supabase', configured: true, connected: false },
+    });
+  } finally {
+    apiServer.close();
+    if (mockSupabaseServer.listening) {
+      mockSupabaseServer.close();
+    }
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevService === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevService;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
+    if (prevPub === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    else process.env.SUPABASE_PUBLISHABLE_KEY = prevPub;
     resetSupabaseClient();
   }
 });

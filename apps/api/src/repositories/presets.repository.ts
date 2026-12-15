@@ -11,7 +11,10 @@ export interface CreateBendPresetInput {
 }
 
 export class PresetsRepository {
-  constructor(private readonly getClient: () => SupabaseClient) {}
+  constructor(
+    private readonly getClient: () => SupabaseClient,
+    private readonly userId?: string,
+  ) {}
 
   async countAll(): Promise<number> {
     try {
@@ -39,6 +42,26 @@ export class PresetsRepository {
     }
   }
 
+  async findMetaById(id: number): Promise<{ id: number; userId: string | null } | null> {
+    try {
+      const { data, error } = await this.getClient()
+        .from('bend_radius_presets')
+        .select('id, user_id')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (error) throw mapSupabaseError(error, { entity: 'presets de raio' });
+      if (!data) return null;
+      const row = data as { id: number | string; user_id?: string | null };
+      return {
+        id: Number(row.id),
+        userId: row.user_id == null ? null : String(row.user_id),
+      };
+    } catch (err) {
+      throw mapSupabaseError(err, { entity: 'presets de raio' });
+    }
+  }
+
   async getRadiusMap(): Promise<Record<number, number>> {
     const list = await this.list();
     const map: Record<number, number> = {};
@@ -53,6 +76,7 @@ export class PresetsRepository {
       const { data, error } = await this.getClient()
         .from('bend_radius_presets')
         .insert({
+          ...(this.userId ? { user_id: this.userId } : {}),
           name: input.name,
           nominal_diameter_label: input.nominalDiameterLabel,
           radius_mm: input.radiusMm,
@@ -83,6 +107,7 @@ export class PresetsRepository {
         .from('bend_radius_presets')
         .insert(
           inputs.map((i) => ({
+            ...(this.userId ? { user_id: this.userId } : {}),
             name: i.name,
             nominal_diameter_label: i.nominalDiameterLabel,
             radius_mm: i.radiusMm,
@@ -105,11 +130,11 @@ export class PresetsRepository {
 
   async delete(id: number): Promise<boolean> {
     try {
-      const { data, error } = await this.getClient()
-        .from('bend_radius_presets')
-        .delete()
-        .eq('id', id)
-        .select('id');
+      let query = this.getClient().from('bend_radius_presets').delete().eq('id', id);
+      if (this.userId) {
+        query = query.eq('user_id', this.userId);
+      }
+      const { data, error } = await query.select('id');
 
       if (error) throw mapSupabaseError(error, { entity: 'presets de raio' });
       return Array.isArray(data) && data.length > 0;

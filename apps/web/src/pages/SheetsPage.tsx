@@ -220,6 +220,7 @@ export const SheetsPage: React.FC<SheetsPageProps> = ({
             onChange={(e) => onSelectProject(Number(e.target.value))}
             className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md bg-white"
           >
+            {projects.length === 0 && <option value="">Nenhum projeto disponível</option>}
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.code} — {p.name}
@@ -619,7 +620,14 @@ export const SheetsPage: React.FC<SheetsPageProps> = ({
                           onClick={() =>
                             item.id &&
                             selectedProjectId &&
-                            api.deleteBomItem(item.id).then(() => api.listBom(selectedProjectId).then(setBomItems))
+                            api
+                              .deleteBomItem(item.id)
+                              .then(() => api.listBom(selectedProjectId).then(setBomItems))
+                              .catch((err) =>
+                                setError(
+                                  err instanceof Error ? err.message : 'Erro ao remover item.',
+                                ),
+                              )
                           }
                           aria-label={`Remover material ${item.code}`}
                           className="text-red-600 hover:text-red-800 p-1"

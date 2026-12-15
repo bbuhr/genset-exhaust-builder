@@ -25,13 +25,18 @@ export interface UpdateProjectInput {
 }
 
 export class ProjectsRepository {
-  constructor(private readonly getClient: () => SupabaseClient) {}
+  constructor(
+    private readonly getClient: () => SupabaseClient,
+    private readonly userId?: string,
+  ) {}
 
   async countAll(): Promise<number> {
     try {
-      const { count, error } = await this.getClient()
-        .from('projects')
-        .select('id', { count: 'exact', head: true });
+      let query = this.getClient().from('projects').select('id', { count: 'exact', head: true });
+      if (this.userId) {
+        query = query.eq('user_id', this.userId);
+      }
+      const { count, error } = await query;
       if (error) throw mapSupabaseError(error, { entity: 'projetos' });
       return count ?? 0;
     } catch (err) {
@@ -43,8 +48,13 @@ export class ProjectsRepository {
     try {
       let query = this.getClient()
         .from('projects')
-        .select('id, code, name, client, description, status, created_at, updated_at')
-        .order('updated_at', { ascending: false });
+        .select('id, code, name, client, description, status, created_at, updated_at');
+
+      if (this.userId) {
+        query = query.eq('user_id', this.userId);
+      }
+
+      query = query.order('updated_at', { ascending: false });
 
       if (typeof limit === 'number' && limit > 0) {
         query = query.limit(limit);
@@ -64,11 +74,16 @@ export class ProjectsRepository {
 
   async findById(id: number): Promise<ProjectEntity | null> {
     try {
-      const { data, error } = await this.getClient()
+      let query = this.getClient()
         .from('projects')
         .select('id, code, name, client, description, status, created_at, updated_at')
-        .eq('id', id)
-        .maybeSingle();
+        .eq('id', id);
+
+      if (this.userId) {
+        query = query.eq('user_id', this.userId);
+      }
+
+      const { data, error } = await query.maybeSingle();
 
       if (error) throw mapSupabaseError(error, { entity: 'projetos' });
       if (!data) return null;
@@ -85,6 +100,7 @@ export class ProjectsRepository {
       const { data, error } = await this.getClient()
         .from('projects')
         .insert({
+          ...(this.userId ? { user_id: this.userId } : {}),
           code: input.code,
           name: input.name,
           client: input.client,
@@ -107,7 +123,7 @@ export class ProjectsRepository {
 
   async update(id: number, input: UpdateProjectInput): Promise<ProjectEntity | null> {
     try {
-      const { data, error } = await this.getClient()
+      let query = this.getClient()
         .from('projects')
         .update({
           code: input.code,
@@ -117,7 +133,13 @@ export class ProjectsRepository {
           status: input.status,
           updated_at: input.updatedAt,
         })
-        .eq('id', id)
+        .eq('id', id);
+
+      if (this.userId) {
+        query = query.eq('user_id', this.userId);
+      }
+
+      const { data, error } = await query
         .select('id, code, name, client, description, status, created_at, updated_at')
         .maybeSingle();
 
@@ -133,10 +155,11 @@ export class ProjectsRepository {
 
   async touchUpdatedAt(id: number, updatedAt: string): Promise<void> {
     try {
-      const { error } = await this.getClient()
-        .from('projects')
-        .update({ updated_at: updatedAt })
-        .eq('id', id);
+      let query = this.getClient().from('projects').update({ updated_at: updatedAt }).eq('id', id);
+      if (this.userId) {
+        query = query.eq('user_id', this.userId);
+      }
+      const { error } = await query;
       if (error) throw mapSupabaseError(error, { entity: 'projetos' });
     } catch (err) {
       throw mapSupabaseError(err, { entity: 'projetos' });
@@ -145,11 +168,11 @@ export class ProjectsRepository {
 
   async delete(id: number): Promise<boolean> {
     try {
-      const { data, error } = await this.getClient()
-        .from('projects')
-        .delete()
-        .eq('id', id)
-        .select('id');
+      let query = this.getClient().from('projects').delete().eq('id', id);
+      if (this.userId) {
+        query = query.eq('user_id', this.userId);
+      }
+      const { data, error } = await query.select('id');
 
       if (error) throw mapSupabaseError(error, { entity: 'projetos' });
       return Array.isArray(data) && data.length > 0;

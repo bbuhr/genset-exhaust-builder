@@ -23,20 +23,143 @@ export class InMemorySupabaseDatabase {
     null;
 }
 
+export interface InMemoryRlsOptions {
+  /**
+   * Quando definido, simula as políticas RLS da Migration 005 para o usuário autenticado.
+   * `null` representa usuário sem privilégios / anônimo; `string` representa `auth.uid()`.
+   */
+  rlsUserId?: string | null;
+}
+
 function clone<T>(v: T): T {
   return v === undefined ? v : JSON.parse(JSON.stringify(v));
 }
 
-function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
+function isOwnedProject(db: InMemorySupabaseDatabase, projectId: unknown, rlsUserId: string | null): boolean {
+  if (!rlsUserId) return false;
+  const pid = Number(projectId);
+  return db.tables.projects.rows.some(
+    (p) => Number(p.id) === pid && p.user_id !== null && p.user_id !== undefined && p.user_id === rlsUserId,
+  );
+}
+
+function canSelectWithRls(
+  db: InMemorySupabaseDatabase,
+  table: string,
+  row: Row,
+  rlsUserId: string | null,
+): boolean {
+  if (!rlsUserId) return false;
+  if (table === 'projects' || table === 'app_settings') {
+    return row.user_id !== null && row.user_id !== undefined && row.user_id === rlsUserId;
+  }
+  if (table === 'parts' || table === 'sheets' || table === 'bom_items') {
+    return isOwnedProject(db, row.project_id, rlsUserId);
+  }
+  if (table === 'bend_radius_presets' || table === 'material_catalog' || table === 'part_templates') {
+    return row.user_id === null || row.user_id === undefined || row.user_id === rlsUserId;
+  }
+  return false;
+}
+
+function canMutateExistingWithRls(
+  db: InMemorySupabaseDatabase,
+  table: string,
+  row: Row,
+  rlsUserId: string | null,
+): boolean {
+  if (!rlsUserId) return false;
+  if (
+    table === 'projects' ||
+    table === 'app_settings' ||
+    table === 'bend_radius_presets' ||
+    table === 'material_catalog' ||
+    table === 'part_templates'
+  ) {
+    return row.user_id !== null && row.user_id !== undefined && row.user_id === rlsUserId;
+  }
+  if (table === 'parts' || table === 'sheets' || table === 'bom_items') {
+    return isOwnedProject(db, row.project_id, rlsUserId);
+  }
+  return false;
+}
+
+function validateInsertWithRls(
+  db: InMemorySupabaseDatabase,
+  table: string,
+  item: Row,
+  rlsUserId: string | null,
+): { code: string; message: string } | null {
+  if (!rlsUserId) {
+    return { code: '42501', message: 'new row violates row-level security policy' };
+  }
+  if (
+    table === 'projects' ||
+    table === 'app_settings' ||
+    table === 'bend_radius_presets' ||
+    table === 'material_catalog' ||
+    table === 'part_templates'
+  ) {
+    if (item.user_id === null || item.user_id === undefined || item.user_id !== rlsUserId) {
+      return { code: '42501', message: `new row violates row-level security policy for table "${table}"` };
+    }
+  }
+  if (table === 'parts' || table === 'sheets' || table === 'bom_items') {
+    if (!isOwnedProject(db, item.project_id, rlsUserId)) {
+      return { code: '42501', message: `new row violates row-level security policy for table "${table}"` };
+    }
+  }
+  if (table === 'sheets') {
+    const partIds = item.part_ids_json;
+    if (!Array.isArray(partIds)) {
+      return { code: '23514', message: 'sheets.part_ids_json must be an array' };
+    }
+    for (const rawId of partIds) {
+      if (typeof rawId !== 'number' || !Number.isInteger(rawId) || rawId < 1) {
+        return { code: '42501', message: 'new row violates row-level security policy for table "sheets"' };
+      }
+      const partBelongsToOwnedProject = db.tables.parts.rows.some(
+        (pt) =>
+          Number(pt.id) === rawId &&
+          Number(pt.project_id) === Number(item.project_id) &&
+          isOwnedProject(db, pt.project_id, rlsUserId),
+      );
+      if (!partBelongsToOwnedProject) {
+        return { code: '42501', message: 'new row violates row-level security policy for table "sheets"' };
+      }
+    }
+  }
+  if (table === 'bom_items' && item.part_id !== null && item.part_id !== undefined) {
+    const partBelongsToOwnedProject = db.tables.parts.rows.some(
+      (pt) =>
+        Number(pt.id) === Number(item.part_id) &&
+        Number(pt.project_id) === Number(item.project_id) &&
+        isOwnedProject(db, pt.project_id, rlsUserId),
+    );
+    if (!partBelongsToOwnedProject) {
+      return { code: '42501', message: 'new row violates row-level security policy for table "bom_items"' };
+    }
+  }
+  return null;
+}
+
+function makeQueryBuilder(
+  db: InMemorySupabaseDatabase,
+  table: string,
+  rlsOptions?: InMemoryRlsOptions,
+) {
   let op: 'select' | 'insert' | 'update' | 'upsert' | 'delete' = 'select';
   let payload: unknown = null;
   let onConflict = 'id';
   let selectOpts: { count?: 'exact'; head?: boolean } | undefined;
   let returnSelection = false;
-  const filters: { col: string; val: unknown }[] = [];
+  const filters: ({ kind: 'eq'; col: string; val: unknown } | { kind: 'in'; col: string; vals: unknown[] })[] =
+    [];
   let orderSpec: { col: string; ascending: boolean } | null = null;
   let limitCount: number | null = null;
   let cardinality: 'many' | 'single' | 'maybeSingle' = 'many';
+  const rlsActive = rlsOptions?.rlsUserId !== undefined;
+  const rlsUserId = rlsOptions?.rlsUserId ?? null;
 
   const execute = async (): Promise<{
     data: unknown;
@@ -57,10 +180,16 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
       };
     }
 
-    const matches = (row: Row) => filters.every((f) => row[f.col] === f.val);
+    const matchesFilters = (row: Row) =>
+      filters.every((f) => {
+        if (f.kind === 'eq') return row[f.col] === f.val;
+        return f.vals.includes(row[f.col]);
+      });
 
     if (op === 'select') {
-      let rows = store.rows.filter(matches).map((r) => clone(r));
+      let rows = store.rows
+        .filter((r) => matchesFilters(r) && (!rlsActive || canSelectWithRls(db, table, r, rlsUserId)))
+        .map((r) => clone(r));
       if (orderSpec) {
         const { col, ascending } = orderSpec;
         rows.sort((a, b) => {
@@ -84,7 +213,10 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
       }
       if (cardinality === 'single') {
         if (rows.length !== 1) {
-          return { data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned' } };
+          return {
+            data: null,
+            error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned' },
+          };
         }
         return { data: rows[0], error: null, count: totalCount };
       }
@@ -100,8 +232,20 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
     if (op === 'insert' || op === 'upsert') {
       const items = (Array.isArray(payload) ? payload : [payload]) as Row[];
       const inserted: Row[] = [];
+      const conflictCols = onConflict
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean);
+
       for (const rawItem of items) {
         const item = clone(rawItem);
+
+        if (rlsActive) {
+          const rlsErr = validateInsertWithRls(db, table, item, rlsUserId);
+          if (rlsErr) {
+            return { data: null, error: rlsErr };
+          }
+        }
 
         // Enforce FKs
         if (table === 'parts' || table === 'sheets' || table === 'bom_items') {
@@ -113,7 +257,10 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
         if (table === 'bom_items' && item.part_id !== null && item.part_id !== undefined) {
           const partId = Number(item.part_id);
           if (!db.tables.parts.rows.some((p) => Number(p.id) === partId)) {
-            return { data: null, error: { code: '23503', message: 'insert or update violates foreign key constraint on part_id' } };
+            return {
+              data: null,
+              error: { code: '23503', message: 'insert or update violates foreign key constraint on part_id' },
+            };
           }
         }
 
@@ -123,32 +270,44 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
         }
 
         if (op === 'upsert') {
-          const conflictIdx = store.rows.findIndex((r) => r[onConflict] === item[onConflict]);
+          const conflictIdx = store.rows.findIndex((r) =>
+            conflictCols.every((c) => (r[c] ?? null) === (item[c] ?? null)),
+          );
           if (conflictIdx >= 0) {
-            store.rows[conflictIdx] = { ...store.rows[conflictIdx], ...item };
+            const existingRow = store.rows[conflictIdx];
+            if (rlsActive && !canMutateExistingWithRls(db, table, existingRow, rlsUserId)) {
+              return { data: null, error: { code: '42501', message: 'new row violates row-level security policy' } };
+            }
+            store.rows[conflictIdx] = { ...existingRow, ...item };
             inserted.push(clone(store.rows[conflictIdx]));
             continue;
           }
         }
 
-        // Enforce unique constraints
+        // Enforce scoped unique constraints (Migration 005)
         if (table === 'bend_radius_presets' || table === 'part_templates') {
-          if (store.rows.some((r) => r.name === item.name)) {
+          const itemOwner = item.user_id ?? null;
+          if (store.rows.some((r) => (r.user_id ?? null) === itemOwner && r.name === item.name)) {
             return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
           }
         }
         if (table === 'material_catalog') {
-          if (store.rows.some((r) => r.code === item.code)) {
+          const itemOwner = item.user_id ?? null;
+          if (store.rows.some((r) => (r.user_id ?? null) === itemOwner && r.code === item.code)) {
+            return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
+          }
+        }
+        if (table === 'app_settings') {
+          const itemOwner = item.user_id ?? null;
+          if (store.rows.some((r) => (r.user_id ?? null) === itemOwner && r.key === item.key)) {
             return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
           }
         }
 
-        if (table !== 'app_settings') {
-          if (item.id === undefined || item.id === null) {
-            item.id = store.nextId++;
-          } else {
-            store.nextId = Math.max(store.nextId, Number(item.id) + 1);
-          }
+        if (item.id === undefined || item.id === null) {
+          item.id = store.nextId++;
+        } else {
+          store.nextId = Math.max(store.nextId, Number(item.id) + 1);
         }
 
         store.rows.push(item);
@@ -165,8 +324,16 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
       const patch = clone(payload as Row);
       const updated: Row[] = [];
       for (let i = 0; i < store.rows.length; i++) {
-        if (matches(store.rows[i])) {
-          store.rows[i] = { ...store.rows[i], ...patch };
+        const current = store.rows[i];
+        if (matchesFilters(current) && (!rlsActive || canMutateExistingWithRls(db, table, current, rlsUserId))) {
+          const nextRow = { ...current, ...patch };
+          if (rlsActive) {
+            const rlsErr = validateInsertWithRls(db, table, nextRow, rlsUserId);
+            if (rlsErr) {
+              return { data: null, error: rlsErr };
+            }
+          }
+          store.rows[i] = nextRow;
           updated.push(clone(store.rows[i]));
         }
       }
@@ -182,7 +349,7 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
     // delete
     const deleted: Row[] = [];
     store.rows = store.rows.filter((r) => {
-      if (matches(r)) {
+      if (matchesFilters(r) && (!rlsActive || canMutateExistingWithRls(db, table, r, rlsUserId))) {
         deleted.push(clone(r));
         return false;
       }
@@ -201,6 +368,11 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
       for (const b of db.tables.bom_items.rows) {
         if (b.part_id !== null && deletedPartIds.has(Number(b.part_id))) {
           b.part_id = null;
+        }
+      }
+      for (const s of db.tables.sheets.rows) {
+        if (Array.isArray(s.part_ids_json)) {
+          s.part_ids_json = s.part_ids_json.filter((pid) => !deletedPartIds.has(Number(pid)));
         }
       }
     }
@@ -236,7 +408,11 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
       return builder;
     },
     eq(col: string, val: unknown) {
-      filters.push({ col, val });
+      filters.push({ kind: 'eq', col, val });
+      return builder;
+    },
+    in(col: string, vals: unknown[]) {
+      filters.push({ kind: 'in', col, vals });
       return builder;
     },
     order(col: string, opts?: { ascending?: boolean }) {
@@ -268,10 +444,11 @@ function makeQueryBuilder(db: InMemorySupabaseDatabase, table: string) {
 
 export function createInMemorySupabaseClient(
   db: InMemorySupabaseDatabase = new InMemorySupabaseDatabase(),
+  rlsOptions?: InMemoryRlsOptions,
 ): { client: SupabaseClient; db: InMemorySupabaseDatabase } {
   const client = {
     from(table: string) {
-      return makeQueryBuilder(db, table);
+      return makeQueryBuilder(db, table, rlsOptions);
     },
   } as unknown as SupabaseClient;
 

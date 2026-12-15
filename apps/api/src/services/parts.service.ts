@@ -11,6 +11,10 @@ export class PartsService {
   constructor(private readonly repos: RepositoriesBundle) {}
 
   async listParts(projectId: number): Promise<PartRecord[]> {
+    const project = await this.repos.projects.findById(projectId);
+    if (!project) {
+      throw new DomainError(404, 'Projeto não encontrado.');
+    }
     return this.repos.parts.listByProject(projectId);
   }
 
@@ -82,6 +86,10 @@ export class PartsService {
     const existing = await this.repos.parts.findById(id);
     if (!existing) {
       throw new DomainError(404, 'Peça não encontrada.');
+    }
+    const project = await this.repos.projects.findById(existing.projectId);
+    if (!project) {
+      throw new DomainError(404, 'Projeto não encontrado.');
     }
 
     const parameters = payload.parameters ?? existing.parameters;

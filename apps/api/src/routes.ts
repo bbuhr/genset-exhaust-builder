@@ -10,8 +10,25 @@ import {
   PersistenceError,
   sanitizeTechnicalMessage,
 } from './database/errors.ts';
-import { checkSupabaseHealth } from './database/supabase.ts';
+import { checkSupabaseHealth, createSupabaseUserClient } from './database/supabase.ts';
+import {
+  createAuthMiddleware,
+  getRequestAuth,
+  type RequestAuthContext,
+  type VerifyAccessTokenFn,
+} from './middleware/auth.ts';
+import { createRepositories } from './repositories/index.ts';
 import { createServices, type ServicesBundle } from './services/index.ts';
+
+export interface ApiRouterOptions {
+  verifyAccessToken?: VerifyAccessTokenFn;
+  createRequestServices?: (auth: RequestAuthContext) => ServicesBundle;
+  healthCheck?: () => Promise<{
+    configured: boolean;
+    connected: boolean;
+    errorCode?: string;
+  }>;
+}
 
 function asyncHandler(
   fn: (req: Request, res: Response, next: NextFunction) => Promise<void>,
@@ -29,25 +46,33 @@ function parsePositiveId(raw: string, label: string): number {
   return id;
 }
 
-export function createApiRouter(
-  services: ServicesBundle = createServices(),
-  healthCheck: () => Promise<{
-    configured: boolean;
-    connected: boolean;
-    restStatus?: number;
-    restContentType?: string;
-    keyKind?: string;
-    urlShape?: {
-      isHttps: boolean;
-      isSupabaseCoHost: boolean;
-      hasRootPathOnly: boolean;
-    };
-    errorCode?: string;
-    technicalCode?: string;
-  }> = checkSupabaseHealth,
-): express.Router {
-  const router = Router();
+function createDefaultRequestServices(auth: RequestAuthContext): ServicesBundle {
+  const userClient = createSupabaseUserClient(auth.accessToken);
+  const repos = createRepositories(() => userClient, { userId: auth.user.id });
+  return createServices(repos);
+}
 
+export function createApiRouter(options: ApiRouterOptions = {}): express.Router {
+  const router = Router();
+  const healthCheck = options.healthCheck ?? checkSupabaseHealth;
+  const authMiddleware = createAuthMiddleware(options.verifyAccessToken);
+  const createRequestServices = options.createRequestServices ?? createDefaultRequestServices;
+  const requestServicesStore = new WeakMap<Request, ServicesBundle>();
+
+  const getRequestServices = (req: Request): ServicesBundle => {
+    const services = requestServicesStore.get(req);
+    if (!services) {
+      throw new PersistenceError(
+        'UNAUTHORIZED',
+        401,
+        'Contexto de serviço autenticado ausente na requisição.',
+        'UNAUTHORIZED',
+      );
+    }
+    return services;
+  };
+
+  // ==================== ROTA PÚBLICA DE SAÚDE ====================
   router.get(
     '/health',
     asyncHandler(async (_req, res) => {
@@ -58,21 +83,30 @@ export function createApiRouter(
           provider: 'supabase',
           configured: dbHealth.configured,
           connected: dbHealth.connected,
-          ...(dbHealth.restStatus !== undefined ? { restStatus: dbHealth.restStatus } : {}),
-          ...(dbHealth.restContentType ? { restContentType: dbHealth.restContentType } : {}),
-          ...(dbHealth.keyKind ? { keyKind: dbHealth.keyKind } : {}),
-          ...(dbHealth.urlShape ? { urlShape: dbHealth.urlShape } : {}),
-          ...(dbHealth.errorCode ? { code: dbHealth.errorCode } : {}),
-          ...(dbHealth.technicalCode ? { technicalCode: dbHealth.technicalCode } : {}),
         },
       });
     }),
   );
 
+  // ==================== AUTENTICAÇÃO E ESCOPO POR REQUISIÇÃO ====================
+  router.use(authMiddleware);
+
+  router.use((req, _res, next) => {
+    try {
+      const auth = getRequestAuth(req);
+      const services = createRequestServices(auth);
+      requestServicesStore.set(req, services);
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== DASHBOARD ====================
   router.get(
     '/dashboard',
-    asyncHandler(async (_req, res) => {
-      const summary = await services.dashboard.getDashboard();
+    asyncHandler(async (req, res) => {
+      const summary = await getRequestServices(req).dashboard.getDashboard();
       res.json(summary);
     }),
   );
@@ -82,7 +116,7 @@ export function createApiRouter(
     '/projects',
     asyncHandler(async (req, res) => {
       const search = typeof req.query.search === 'string' ? req.query.search : undefined;
-      const list = await services.projects.listProjects(search);
+      const list = await getRequestServices(req).projects.listProjects(search);
       res.json(list);
     }),
   );
@@ -90,7 +124,7 @@ export function createApiRouter(
   router.post(
     '/projects',
     asyncHandler(async (req, res) => {
-      const created = await services.projects.createProject(req.body ?? {});
+      const created = await getRequestServices(req).projects.createProject(req.body ?? {});
       res.status(201).json(created);
     }),
   );
@@ -99,7 +133,7 @@ export function createApiRouter(
     '/projects/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'projeto');
-      const updated = await services.projects.updateProject(id, req.body ?? {});
+      const updated = await getRequestServices(req).projects.updateProject(id, req.body ?? {});
       res.json(updated);
     }),
   );
@@ -108,7 +142,7 @@ export function createApiRouter(
     '/projects/:id/duplicate',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'projeto');
-      const clone = await services.projects.duplicateProject(id);
+      const clone = await getRequestServices(req).projects.duplicateProject(id);
       res.status(201).json(clone);
     }),
   );
@@ -117,7 +151,7 @@ export function createApiRouter(
     '/projects/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'projeto');
-      await services.projects.deleteProject(id);
+      await getRequestServices(req).projects.deleteProject(id);
       res.status(204).end();
     }),
   );
@@ -127,7 +161,7 @@ export function createApiRouter(
     '/projects/:projectId/parts',
     asyncHandler(async (req, res) => {
       const projectId = parsePositiveId(req.params.projectId, 'projeto');
-      const list = await services.parts.listParts(projectId);
+      const list = await getRequestServices(req).parts.listParts(projectId);
       res.json(list);
     }),
   );
@@ -136,7 +170,7 @@ export function createApiRouter(
     '/projects/:projectId/parts',
     asyncHandler(async (req, res) => {
       const projectId = parsePositiveId(req.params.projectId, 'projeto');
-      const created = await services.parts.createPart(projectId, req.body ?? {});
+      const created = await getRequestServices(req).parts.createPart(projectId, req.body ?? {});
       res.status(201).json(created);
     }),
   );
@@ -145,7 +179,7 @@ export function createApiRouter(
     '/parts/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'peça');
-      const updated = await services.parts.updatePart(id, req.body ?? {});
+      const updated = await getRequestServices(req).parts.updatePart(id, req.body ?? {});
       res.json(updated);
     }),
   );
@@ -154,7 +188,7 @@ export function createApiRouter(
     '/parts/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'peça');
-      await services.parts.deletePart(id);
+      await getRequestServices(req).parts.deletePart(id);
       res.status(204).end();
     }),
   );
@@ -164,7 +198,10 @@ export function createApiRouter(
     '/geometry/calculate',
     asyncHandler(async (req, res) => {
       const { parameters, manualDimensionOffsets = {} } = req.body ?? {};
-      const result = await services.parts.calculateGeometry(parameters, manualDimensionOffsets);
+      const result = await getRequestServices(req).parts.calculateGeometry(
+        parameters,
+        manualDimensionOffsets,
+      );
       res.json(result);
     }),
   );
@@ -174,7 +211,7 @@ export function createApiRouter(
     '/projects/:projectId/sheets',
     asyncHandler(async (req, res) => {
       const projectId = parsePositiveId(req.params.projectId, 'projeto');
-      const list = await services.sheets.listSheets(projectId);
+      const list = await getRequestServices(req).sheets.listSheets(projectId);
       res.json(list);
     }),
   );
@@ -183,7 +220,7 @@ export function createApiRouter(
     '/projects/:projectId/sheets',
     asyncHandler(async (req, res) => {
       const projectId = parsePositiveId(req.params.projectId, 'projeto');
-      const created = await services.sheets.createSheet(projectId, req.body ?? {});
+      const created = await getRequestServices(req).sheets.createSheet(projectId, req.body ?? {});
       res.status(201).json(created);
     }),
   );
@@ -192,7 +229,7 @@ export function createApiRouter(
     '/sheets/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'prancha');
-      const updated = await services.sheets.updateSheet(id, req.body ?? {});
+      const updated = await getRequestServices(req).sheets.updateSheet(id, req.body ?? {});
       res.json(updated);
     }),
   );
@@ -201,7 +238,7 @@ export function createApiRouter(
     '/sheets/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'prancha');
-      await services.sheets.deleteSheet(id);
+      await getRequestServices(req).sheets.deleteSheet(id);
       res.status(204).end();
     }),
   );
@@ -211,7 +248,7 @@ export function createApiRouter(
     '/projects/:projectId/bom',
     asyncHandler(async (req, res) => {
       const projectId = parsePositiveId(req.params.projectId, 'projeto');
-      const list = await services.bom.listBom(projectId);
+      const list = await getRequestServices(req).bom.listBom(projectId);
       res.json(list);
     }),
   );
@@ -220,7 +257,7 @@ export function createApiRouter(
     '/projects/:projectId/bom',
     asyncHandler(async (req, res) => {
       const projectId = parsePositiveId(req.params.projectId, 'projeto');
-      const created = await services.bom.createBomItem(projectId, req.body ?? {});
+      const created = await getRequestServices(req).bom.createBomItem(projectId, req.body ?? {});
       res.status(201).json(created);
     }),
   );
@@ -229,7 +266,7 @@ export function createApiRouter(
     '/bom/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'material');
-      await services.bom.deleteBomItem(id);
+      await getRequestServices(req).bom.deleteBomItem(id);
       res.status(204).end();
     }),
   );
@@ -237,8 +274,8 @@ export function createApiRouter(
   // ==================== BIBLIOTECA ====================
   router.get(
     '/library/bend-radii',
-    asyncHandler(async (_req, res) => {
-      const list = await services.library.listBendPresets();
+    asyncHandler(async (req, res) => {
+      const list = await getRequestServices(req).library.listBendPresets();
       res.json(list);
     }),
   );
@@ -246,7 +283,7 @@ export function createApiRouter(
   router.post(
     '/library/bend-radii',
     asyncHandler(async (req, res) => {
-      const created = await services.library.createBendPreset(req.body ?? {});
+      const created = await getRequestServices(req).library.createBendPreset(req.body ?? {});
       res.status(201).json(created);
     }),
   );
@@ -255,15 +292,15 @@ export function createApiRouter(
     '/library/bend-radii/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'preset de raio');
-      await services.library.deleteBendPreset(id);
+      await getRequestServices(req).library.deleteBendPreset(id);
       res.status(204).end();
     }),
   );
 
   router.get(
     '/library/materials',
-    asyncHandler(async (_req, res) => {
-      const list = await services.library.listMaterials();
+    asyncHandler(async (req, res) => {
+      const list = await getRequestServices(req).library.listMaterials();
       res.json(list);
     }),
   );
@@ -271,7 +308,7 @@ export function createApiRouter(
   router.post(
     '/library/materials',
     asyncHandler(async (req, res) => {
-      const created = await services.library.createMaterial(req.body ?? {});
+      const created = await getRequestServices(req).library.createMaterial(req.body ?? {});
       res.status(201).json(created);
     }),
   );
@@ -280,15 +317,15 @@ export function createApiRouter(
     '/library/materials/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'material');
-      await services.library.deleteMaterial(id);
+      await getRequestServices(req).library.deleteMaterial(id);
       res.status(204).end();
     }),
   );
 
   router.get(
     '/library/templates',
-    asyncHandler(async (_req, res) => {
-      const list = await services.library.listTemplates();
+    asyncHandler(async (req, res) => {
+      const list = await getRequestServices(req).library.listTemplates();
       res.json(list);
     }),
   );
@@ -296,7 +333,7 @@ export function createApiRouter(
   router.post(
     '/library/templates',
     asyncHandler(async (req, res) => {
-      const created = await services.library.createTemplate(req.body ?? {});
+      const created = await getRequestServices(req).library.createTemplate(req.body ?? {});
       res.status(201).json(created);
     }),
   );
@@ -305,7 +342,7 @@ export function createApiRouter(
     '/library/templates/:id',
     asyncHandler(async (req, res) => {
       const id = parsePositiveId(req.params.id, 'modelo');
-      await services.library.deleteTemplate(id);
+      await getRequestServices(req).library.deleteTemplate(id);
       res.status(204).end();
     }),
   );
@@ -313,8 +350,8 @@ export function createApiRouter(
   // ==================== CONFIGURAÇÕES ====================
   router.get(
     '/settings',
-    asyncHandler(async (_req, res) => {
-      const settings = await services.settings.getSettings();
+    asyncHandler(async (req, res) => {
+      const settings = await getRequestServices(req).settings.getSettings();
       res.json(settings);
     }),
   );
@@ -322,7 +359,7 @@ export function createApiRouter(
   router.put(
     '/settings',
     asyncHandler(async (req, res) => {
-      const saved = await services.settings.updateSettings(req.body);
+      const saved = await getRequestServices(req).settings.updateSettings(req.body);
       res.json(saved);
     }),
   );
@@ -331,7 +368,7 @@ export function createApiRouter(
   router.post(
     '/export/dxf',
     asyncHandler(async (req, res) => {
-      const { content, filename } = await services.exports.exportDxf(req.body ?? {});
+      const { content, filename } = await getRequestServices(req).exports.exportDxf(req.body ?? {});
       res.setHeader('Content-Type', 'application/dxf; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.send(content);
@@ -341,7 +378,7 @@ export function createApiRouter(
   router.post(
     '/export/pdf',
     asyncHandler(async (req, res) => {
-      const { buffer, filename } = await services.exports.exportPdf(req.body ?? {});
+      const { buffer, filename } = await getRequestServices(req).exports.exportPdf(req.body ?? {});
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.send(buffer);
@@ -351,7 +388,7 @@ export function createApiRouter(
   router.post(
     '/export/dwg',
     asyncHandler(async (req, res) => {
-      const result = await services.exports.exportDwg(req.body ?? {});
+      const result = await getRequestServices(req).exports.exportDwg(req.body ?? {});
       if (!result.available || !result.dwgBuffer) {
         res.status(422).json({
           available: false,
@@ -369,7 +406,7 @@ export function createApiRouter(
   router.post(
     '/export/xlsx',
     asyncHandler(async (req, res) => {
-      const { buffer, filename } = await services.exports.exportXlsx(req.body ?? {});
+      const { buffer, filename } = await getRequestServices(req).exports.exportXlsx(req.body ?? {});
       res.setHeader(
         'Content-Type',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -410,5 +447,3 @@ export function createApiRouter(
 
   return router;
 }
-
-export const apiRouter: express.Router = createApiRouter();

@@ -1,4 +1,4 @@
-import { createRepositories, type RepositoriesBundle } from '../repositories/index.ts';
+import type { RepositoriesBundle } from '../repositories/index.ts';
 import { BomService } from './bom.service.ts';
 import { DashboardService } from './dashboard.service.ts';
 import { ExportService } from './export.service.ts';
@@ -19,9 +19,7 @@ export interface ServicesBundle {
   exports: ExportService;
 }
 
-export function createServices(
-  repos: RepositoriesBundle = createRepositories(),
-): ServicesBundle {
+export function createServices(repos: RepositoriesBundle): ServicesBundle {
   return {
     dashboard: new DashboardService(repos),
     projects: new ProjectsService(repos),

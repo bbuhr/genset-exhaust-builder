@@ -32,7 +32,10 @@ export class ExportService {
       this.repos.presets.getRadiusMap(),
     ]);
 
-    if (body.mode === 'part' && body.parameters) {
+    if (body.mode === 'part') {
+      if (!body.parameters) {
+        throw new DomainError(400, 'Parâmetros da peça não informados para exportação.');
+      }
       const calc = calculatePartGeometry(body.parameters as PartParameters, {
         representation: appSettings.representation,
         dimensioning: appSettings.dimensioning,
@@ -70,6 +73,14 @@ export class ExportService {
     }
 
     const projectId = Number(body.projectId);
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new DomainError(400, 'Identificador de projeto inválido.');
+    }
+    const project = await this.repos.projects.findById(projectId);
+    if (!project) {
+      throw new DomainError(404, 'Projeto não encontrado.');
+    }
+
     const partIds = Array.isArray(body.partIds) ? body.partIds.map(Number) : [];
     const [allParts, bomItems] = await Promise.all([
       this.repos.parts.listByProject(projectId),
@@ -148,11 +159,17 @@ export class ExportService {
 
   async exportXlsx(body: Record<string, unknown>): Promise<{ buffer: Buffer; filename: string }> {
     const projectId = Number(body.projectId);
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new DomainError(400, 'Identificador de projeto inválido.');
+    }
     const [proj, bomItems] = await Promise.all([
       this.repos.projects.findById(projectId),
       this.repos.bom.listByProject(projectId),
     ]);
-    const buffer = generateBomXlsxBuffer(proj?.name ?? 'Projeto', bomItems);
+    if (!proj) {
+      throw new DomainError(404, 'Projeto não encontrado.');
+    }
+    const buffer = generateBomXlsxBuffer(proj.name, bomItems);
     const filename =
       typeof body.filename === 'string' ? body.filename : 'lista_materiais.xlsx';
     return { buffer, filename };
