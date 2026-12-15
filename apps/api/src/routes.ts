@@ -9,6 +9,7 @@ import {
   DomainError,
   PersistenceError,
   sanitizeTechnicalMessage,
+  type PersistenceErrorCode,
 } from './database/errors.ts';
 import { checkSupabaseHealth, createSupabaseUserClient } from './database/supabase.ts';
 import {
@@ -46,6 +47,36 @@ function parsePositiveId(raw: string, label: string): number {
   return id;
 }
 
+const CONTROLLED_HEALTH_ERROR_CODES: ReadonlySet<string> = new Set<PersistenceErrorCode>([
+  'CONFIG_MISSING',
+  'CONNECTION_ERROR',
+  'AUTH_INVALID',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+  'TABLE_MISSING',
+  'NOT_FOUND',
+  'FOREIGN_KEY_VIOLATION',
+  'UNIQUE_VIOLATION',
+  'CHECK_VIOLATION',
+  'TIMEOUT',
+  'CONVERSION_ERROR',
+  'QUERY_FAILED',
+]);
+
+function resolveControlledHealthErrorCode(dbHealth: {
+  configured: boolean;
+  connected: boolean;
+  errorCode?: string;
+}): PersistenceErrorCode | undefined {
+  if (dbHealth.connected) {
+    return undefined;
+  }
+  if (dbHealth.errorCode && CONTROLLED_HEALTH_ERROR_CODES.has(dbHealth.errorCode)) {
+    return dbHealth.errorCode as PersistenceErrorCode;
+  }
+  return dbHealth.configured ? 'CONNECTION_ERROR' : 'CONFIG_MISSING';
+}
+
 function createDefaultRequestServices(auth: RequestAuthContext): ServicesBundle {
   const userClient = createSupabaseUserClient(auth.accessToken);
   const repos = createRepositories(() => userClient, { userId: auth.user.id });
@@ -77,12 +108,14 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     '/health',
     asyncHandler(async (_req, res) => {
       const dbHealth = await healthCheck();
+      const errorCode = resolveControlledHealthErrorCode(dbHealth);
       res.json({
         status: 'ok',
         database: {
           provider: 'supabase',
           configured: dbHealth.configured,
           connected: dbHealth.connected,
+          ...(errorCode ? { errorCode } : {}),
         },
       });
     }),
