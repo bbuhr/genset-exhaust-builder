@@ -175,9 +175,13 @@ export class PartsRepository {
     }
   }
 
-  async update(id: number, input: UpdatePartInput): Promise<PartRecord | null> {
+  async update(
+    id: number,
+    input: UpdatePartInput,
+    projectId?: number,
+  ): Promise<PartRecord | null> {
     try {
-      const { data, error } = await this.getClient()
+      let query = this.getClient()
         .from('parts')
         .update({
           part_number: input.partNumber,
@@ -190,7 +194,13 @@ export class PartsRepository {
           notes: input.notes,
           updated_at: input.updatedAt,
         })
-        .eq('id', id)
+        .eq('id', id);
+
+      if (projectId !== undefined) {
+        query = query.eq('project_id', projectId);
+      }
+
+      const { data, error } = await query
         .select(
           'id, project_id, part_number, name, category, quantity, parameters_json, dimension_offsets_json, geometry_summary_json, notes, created_at, updated_at',
         )
@@ -203,13 +213,14 @@ export class PartsRepository {
     }
   }
 
-  async delete(id: number): Promise<{ deleted: boolean; projectId?: number }> {
+  async delete(id: number, projectId?: number): Promise<{ deleted: boolean; projectId?: number }> {
     try {
-      const { data, error } = await this.getClient()
-        .from('parts')
-        .delete()
-        .eq('id', id)
-        .select('id, project_id');
+      let query = this.getClient().from('parts').delete().eq('id', id);
+      if (projectId !== undefined) {
+        query = query.eq('project_id', projectId);
+      }
+
+      const { data, error } = await query.select('id, project_id');
 
       if (error) throw mapSupabaseError(error, { entity: 'peças' });
       if (!Array.isArray(data) || data.length === 0) {

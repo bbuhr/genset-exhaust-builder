@@ -67,9 +67,25 @@ export class ProjectsService {
       throw new DomainError(404, 'Projeto não encontrado.');
     }
 
+    let nextCode = existing.code;
+    if (payload.code !== undefined) {
+      if (typeof payload.code !== 'string' || !payload.code.trim()) {
+        throw new DomainError(400, 'Código do projeto não pode ser vazio.');
+      }
+      nextCode = payload.code.trim();
+    }
+
+    let nextName = existing.name;
+    if (payload.name !== undefined) {
+      if (typeof payload.name !== 'string' || !payload.name.trim()) {
+        throw new DomainError(400, 'Nome do projeto não pode ser vazio.');
+      }
+      nextName = payload.name.trim();
+    }
+
     const updated = await this.repos.projects.update(id, {
-      code: String(payload.code ?? existing.code),
-      name: String(payload.name ?? existing.name),
+      code: nextCode,
+      name: nextName,
       client: String(payload.client ?? existing.client),
       description: String(payload.description ?? existing.description),
       status: String(payload.status ?? existing.status),

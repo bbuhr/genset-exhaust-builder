@@ -7,6 +7,39 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+function parsePositiveIntegerQuantity(raw: unknown): number {
+  if (
+    raw === null ||
+    raw === undefined ||
+    (typeof raw !== 'number' && (typeof raw !== 'string' || raw.trim() === ''))
+  ) {
+    throw new DomainError(400, 'Quantidade da peça deve ser um número inteiro maior ou igual a 1.');
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new DomainError(400, 'Quantidade da peça deve ser um número inteiro maior ou igual a 1.');
+  }
+  return value;
+}
+
+function assertPayloadMatchesProjectId(
+  payload: Record<string, unknown>,
+  expectedProjectId: number,
+): void {
+  for (const [key, rawVal] of Object.entries(payload)) {
+    if (key.toLowerCase().replace(/_/g, '') !== 'projectid' || rawVal === undefined) {
+      continue;
+    }
+    const parsed =
+      typeof rawVal === 'number' || (typeof rawVal === 'string' && rawVal.trim() !== '')
+        ? Number(rawVal)
+        : NaN;
+    if (!Number.isInteger(parsed) || parsed <= 0 || parsed !== expectedProjectId) {
+      throw new DomainError(400, 'Não é permitido alterar ou vincular a peça a outro projeto.');
+    }
+  }
+}
+
 export class PartsService {
   constructor(private readonly repos: RepositoriesBundle) {}
 
@@ -33,9 +66,18 @@ export class PartsService {
     if (!project) {
       throw new DomainError(404, 'Projeto não encontrado.');
     }
-    if (!payload.partNumber?.trim() || !payload.name?.trim() || !payload.parameters) {
+    if (
+      typeof payload.partNumber !== 'string' ||
+      !payload.partNumber.trim() ||
+      typeof payload.name !== 'string' ||
+      !payload.name.trim() ||
+      !payload.parameters
+    ) {
       throw new DomainError(400, 'Identificação, nome e parâmetros da peça são obrigatórios.');
     }
+
+    const quantity =
+      payload.quantity === undefined ? 1 : parsePositiveIntegerQuantity(payload.quantity);
 
     const [appSettings, presetMap] = await Promise.all([
       this.repos.settings.getAppSettings(),
@@ -59,7 +101,7 @@ export class PartsService {
       partNumber: payload.partNumber.trim(),
       name: payload.name.trim(),
       category: payload.parameters.category,
-      quantity: Math.max(1, Number(payload.quantity ?? 1)),
+      quantity,
       parameters: payload.parameters,
       dimensionOffsets,
       geometrySummary: calc.geometry.summary,
@@ -75,13 +117,15 @@ export class PartsService {
   async updatePart(
     id: number,
     payload: {
+      projectId?: unknown;
+      project_id?: unknown;
       partNumber?: string;
       name?: string;
       quantity?: number;
       parameters?: PartParameters;
       dimensionOffsets?: Record<string, number>;
       notes?: string;
-    },
+    } & Record<string, unknown>,
   ): Promise<PartRecord> {
     const existing = await this.repos.parts.findById(id);
     if (!existing) {
@@ -91,6 +135,29 @@ export class PartsService {
     if (!project) {
       throw new DomainError(404, 'Projeto não encontrado.');
     }
+
+    assertPayloadMatchesProjectId(payload, existing.projectId);
+
+    let nextPartNumber = existing.partNumber;
+    if (payload.partNumber !== undefined) {
+      if (typeof payload.partNumber !== 'string' || !payload.partNumber.trim()) {
+        throw new DomainError(400, 'Identificação da peça não pode ser vazia.');
+      }
+      nextPartNumber = payload.partNumber.trim();
+    }
+
+    let nextName = existing.name;
+    if (payload.name !== undefined) {
+      if (typeof payload.name !== 'string' || !payload.name.trim()) {
+        throw new DomainError(400, 'Nome da peça não pode ser vazio.');
+      }
+      nextName = payload.name.trim();
+    }
+
+    const nextQuantity =
+      payload.quantity === undefined
+        ? existing.quantity
+        : parsePositiveIntegerQuantity(payload.quantity);
 
     const parameters = payload.parameters ?? existing.parameters;
     const dimensionOffsets = payload.dimensionOffsets ?? existing.dimensionOffsets;
@@ -111,17 +178,21 @@ export class PartsService {
     }
 
     const ts = nowIso();
-    const updated = await this.repos.parts.update(id, {
-      partNumber: String(payload.partNumber ?? existing.partNumber).trim(),
-      name: String(payload.name ?? existing.name).trim(),
-      category: parameters.category,
-      quantity: Math.max(1, Number(payload.quantity ?? existing.quantity)),
-      parameters,
-      dimensionOffsets,
-      geometrySummary: calc.geometry.summary,
-      notes: String(payload.notes ?? existing.notes),
-      updatedAt: ts,
-    });
+    const updated = await this.repos.parts.update(
+      id,
+      {
+        partNumber: nextPartNumber,
+        name: nextName,
+        category: parameters.category,
+        quantity: nextQuantity,
+        parameters,
+        dimensionOffsets,
+        geometrySummary: calc.geometry.summary,
+        notes: String(payload.notes ?? existing.notes),
+        updatedAt: ts,
+      },
+      existing.projectId,
+    );
 
     if (!updated) {
       throw new DomainError(404, 'Peça não encontrada.');
@@ -132,13 +203,20 @@ export class PartsService {
   }
 
   async deletePart(id: number): Promise<void> {
-    const res = await this.repos.parts.delete(id);
+    const existing = await this.repos.parts.findById(id);
+    if (!existing) {
+      throw new DomainError(404, 'Peça não encontrada.');
+    }
+    const project = await this.repos.projects.findById(existing.projectId);
+    if (!project) {
+      throw new DomainError(404, 'Projeto não encontrado.');
+    }
+
+    const res = await this.repos.parts.delete(id, existing.projectId);
     if (!res.deleted) {
       throw new DomainError(404, 'Peça não encontrada.');
     }
-    if (res.projectId !== undefined) {
-      await this.repos.projects.touchUpdatedAt(res.projectId, nowIso());
-    }
+    await this.repos.projects.touchUpdatedAt(existing.projectId, nowIso());
   }
 
   async calculateGeometry(

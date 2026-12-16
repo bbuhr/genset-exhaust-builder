@@ -629,6 +629,321 @@ test('API Isolamento: usuários A e B, dados legados (ID 1), bibliotecas híbrid
   }
 });
 
+test('API Segurança (PUT/DELETE projetos e peças): integridade pós-ataque, projectId, validação de campos e IDs inválidos', async () => {
+  const db = new InMemorySupabaseDatabase();
+  const { client: seedClient } = createInMemorySupabaseClient(db);
+  await ensureInitialSeedData(createRepositories(() => seedClient));
+
+  const { verifyAccessToken, createRequestServices } = createTestAuthHarness(db);
+  const app = createApiApp({
+    mountRoot: false,
+    verifyAccessToken,
+    createRequestServices,
+    healthCheck: async () => ({ configured: true, connected: true }),
+  });
+
+  const server = app.listen(0);
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}/api`;
+  const headersA = { Authorization: 'Bearer token-user-a', 'Content-Type': 'application/json' };
+  const headersB = { Authorization: 'Bearer token-user-b', 'Content-Type': 'application/json' };
+
+  try {
+    const projARes = await fetch(`${base}/projects`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        code: 'SEC-A',
+        name: 'Projeto Seguro A',
+        client: 'Cliente A',
+        description: 'Original',
+      }),
+    });
+    assert.equal(projARes.status, 201);
+    const projA = (await projARes.json()) as { id: number; code: string; name: string };
+
+    const projBRes = await fetch(`${base}/projects`, {
+      method: 'POST',
+      headers: headersB,
+      body: JSON.stringify({ code: 'SEC-B', name: 'Projeto B' }),
+    });
+    assert.equal(projBRes.status, 201);
+    const projB = (await projBRes.json()) as { id: number };
+
+    const partARes = await fetch(`${base}/projects/${projA.id}/parts`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        partNumber: 'PA-100',
+        name: 'Tubo Original A',
+        quantity: 2,
+        parameters: {
+          category: 'straight',
+          lengthMm: 1200,
+          startEnd: { endType: 'flange' },
+          endEnd: { endType: 'plain' },
+        },
+      }),
+    });
+    assert.equal(partARes.status, 201);
+    const partA = (await partARes.json()) as { id: number; projectId: number; name: string };
+
+    const sheetARes = await fetch(`${base}/projects/${projA.id}/sheets`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        name: 'Prancha Segura A',
+        partIds: [partA.id],
+        titleBlock: {
+          company: 'A',
+          client: 'CA',
+          project: 'SEC-A',
+          description: 'Desc',
+          author: 'A',
+          reviewer: 'A',
+          date: '2026-12-16',
+          scale: 'AUTO',
+          sheetNumber: '01/01',
+          revision: '00',
+        },
+      }),
+    });
+    assert.equal(sheetARes.status, 201);
+
+    const bomARes = await fetch(`${base}/projects/${projA.id}/bom`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({
+        partId: partA.id,
+        code: 'JNT-SEC',
+        description: 'Junta Segura',
+        quantity: 4,
+      }),
+    });
+    assert.equal(bomARes.status, 201);
+
+    // 5.1 Atualização de projeto alheio: B tenta alterar A -> 404 e dados originais intactos
+    const crossUpdateProj = await fetch(`${base}/projects/${projA.id}`, {
+      method: 'PUT',
+      headers: headersB,
+      body: JSON.stringify({ code: 'HACK', name: 'Projeto Hackeado', user_id: USER_B.id }),
+    });
+    assert.equal(crossUpdateProj.status, 404);
+
+    const listAAfterProjAttack = (await (
+      await fetch(`${base}/projects`, { headers: { Authorization: headersA.Authorization } })
+    ).json()) as { id: number; code: string; name: string; client: string; description: string }[];
+    const intactProjA = listAAfterProjAttack.find((p) => p.id === projA.id);
+    assert.equal(intactProjA?.code, 'SEC-A');
+    assert.equal(intactProjA?.name, 'Projeto Seguro A');
+    assert.equal(intactProjA?.client, 'Cliente A');
+    assert.equal(
+      db.tables.projects.rows.find((r) => Number(r.id) === projA.id)?.user_id,
+      USER_A.id,
+    );
+
+    // Tentativa de alterar user_id/id no PUT pelo próprio dono não modifica propriedade nem ID; valida trim
+    const ownUpdateProj = await fetch(`${base}/projects/${projA.id}`, {
+      method: 'PUT',
+      headers: headersA,
+      body: JSON.stringify({
+        id: 99999,
+        user_id: USER_B.id,
+        userId: USER_B.id,
+        code: '  SEC-A-REV  ',
+        name: '  Projeto Seguro A Rev  ',
+      }),
+    });
+    assert.equal(ownUpdateProj.status, 200);
+    const ownUpdatedProjJson = (await ownUpdateProj.json()) as { id: number; code: string; name: string };
+    assert.equal(ownUpdatedProjJson.id, projA.id);
+    assert.equal(ownUpdatedProjJson.code, 'SEC-A-REV');
+    assert.equal(ownUpdatedProjJson.name, 'Projeto Seguro A Rev');
+    assert.equal(
+      db.tables.projects.rows.find((r) => Number(r.id) === projA.id)?.user_id,
+      USER_A.id,
+    );
+
+    for (const invalidProjBody of [{ code: '' }, { code: '   ' }, { name: '' }, { name: '   ' }]) {
+      const r = await fetch(`${base}/projects/${projA.id}`, {
+        method: 'PUT',
+        headers: headersA,
+        body: JSON.stringify(invalidProjBody),
+      });
+      assert.equal(r.status, 400);
+    }
+
+    // 5.2 Exclusão de projeto alheio: B tenta excluir A -> 404 e projeto/peças intactos
+    const crossDeleteProj = await fetch(`${base}/projects/${projA.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: headersB.Authorization },
+    });
+    assert.equal(crossDeleteProj.status, 404);
+
+    const partsAfterDelProjAttempt = (await (
+      await fetch(`${base}/projects/${projA.id}/parts`, {
+        headers: { Authorization: headersA.Authorization },
+      })
+    ).json()) as { id: number; name: string }[];
+    assert.equal(partsAfterDelProjAttempt.length, 1);
+    assert.equal(partsAfterDelProjAttempt[0]?.id, partA.id);
+
+    // 5.3 Atualização de peça alheia: B tenta alterar peça A -> 404 e peça intacta
+    const crossUpdatePart = await fetch(`${base}/parts/${partA.id}`, {
+      method: 'PUT',
+      headers: headersB,
+      body: JSON.stringify({ name: 'Peça Hackeada', projectId: projB.id }),
+    });
+    assert.equal(crossUpdatePart.status, 404);
+
+    const partsAfterCrossPartPut = (await (
+      await fetch(`${base}/projects/${projA.id}/parts`, {
+        headers: { Authorization: headersA.Authorization },
+      })
+    ).json()) as { id: number; partNumber: string; name: string; quantity: number; projectId: number }[];
+    assert.equal(partsAfterCrossPartPut[0]?.partNumber, 'PA-100');
+    assert.equal(partsAfterCrossPartPut[0]?.name, 'Tubo Original A');
+    assert.equal(partsAfterCrossPartPut[0]?.quantity, 2);
+    assert.equal(partsAfterCrossPartPut[0]?.projectId, projA.id);
+
+    // projectId / project_id diferente do projeto real -> 400 e peça intacta
+    for (const badProjectPayload of [
+      { projectId: projB.id, name: 'Mover' },
+      { project_id: projB.id, name: 'Mover' },
+      { projectId: projA.id, project_id: projB.id, name: 'Ambíguo' },
+      { projectId: 'invalido', name: 'Inválido' },
+    ]) {
+      const r = await fetch(`${base}/parts/${partA.id}`, {
+        method: 'PUT',
+        headers: headersA,
+        body: JSON.stringify(badProjectPayload),
+      });
+      assert.equal(r.status, 400);
+    }
+
+    // Validação de partNumber, name e quantity em PUT /parts/:id -> 400 (nunca 500)
+    for (const invalidPartBody of [
+      { partNumber: '' },
+      { partNumber: '   ' },
+      { name: '' },
+      { name: '   ' },
+      { quantity: 0 },
+      { quantity: -3 },
+      { quantity: 1.5 },
+      { quantity: 'abc' },
+    ]) {
+      const r = await fetch(`${base}/parts/${partA.id}`, {
+        method: 'PUT',
+        headers: headersA,
+        body: JSON.stringify(invalidPartBody),
+      });
+      assert.equal(r.status, 400);
+    }
+
+    // projectId igual ao projeto real + tentativa de spoof de user_id/project_id -> 200 sem alteração de posse/vínculo
+    const validPartUpdate = await fetch(`${base}/parts/${partA.id}`, {
+      method: 'PUT',
+      headers: headersA,
+      body: JSON.stringify({
+        id: 88888,
+        projectId: projA.id,
+        project_id: projA.id,
+        user_id: USER_B.id,
+        userId: USER_B.id,
+        partNumber: '  PA-100-REV  ',
+        name: '  Tubo Original A Rev  ',
+        quantity: 3,
+      }),
+    });
+    assert.equal(validPartUpdate.status, 200);
+    const updatedPartJson = (await validPartUpdate.json()) as {
+      id: number;
+      projectId: number;
+      partNumber: string;
+      name: string;
+      quantity: number;
+    };
+    assert.equal(updatedPartJson.id, partA.id);
+    assert.equal(updatedPartJson.projectId, projA.id);
+    assert.equal(updatedPartJson.partNumber, 'PA-100-REV');
+    assert.equal(updatedPartJson.name, 'Tubo Original A Rev');
+    assert.equal(updatedPartJson.quantity, 3);
+    assert.equal(
+      db.tables.projects.rows.find((r) => Number(r.id) === projA.id)?.user_id,
+      USER_A.id,
+    );
+
+    // 5.4 Exclusão de peça alheia: B tenta excluir peça A -> 404, peça intacta, sem efeito colateral em pranchas/BOM
+    const crossDeletePart = await fetch(`${base}/parts/${partA.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: headersB.Authorization },
+    });
+    assert.equal(crossDeletePart.status, 404);
+
+    const [partsIntact, sheetsIntact, bomIntact] = await Promise.all([
+      fetch(`${base}/projects/${projA.id}/parts`, {
+        headers: { Authorization: headersA.Authorization },
+      }).then((r) => r.json() as Promise<{ id: number }[]>),
+      fetch(`${base}/projects/${projA.id}/sheets`, {
+        headers: { Authorization: headersA.Authorization },
+      }).then((r) => r.json() as Promise<{ partIds: number[] }[]>),
+      fetch(`${base}/projects/${projA.id}/bom`, {
+        headers: { Authorization: headersA.Authorization },
+      }).then((r) => r.json() as Promise<{ partId: number | null }[]>),
+    ]);
+    assert.equal(partsIntact.length, 1);
+    assert.equal(partsIntact[0]?.id, partA.id);
+    assert.deepEqual(sheetsIntact[0]?.partIds, [partA.id]);
+    assert.equal(bomIntact[0]?.partId, partA.id);
+
+    // 5.5 Manipulação de identificadores na URL em rotas de atualização e exclusão -> 400
+    for (const invalidId of ['0', '-1', '1.5', 'abc', '1,id.neq.0']) {
+      const encoded = encodeURIComponent(invalidId);
+      assert.equal(
+        (
+          await fetch(`${base}/projects/${encoded}`, {
+            method: 'PUT',
+            headers: headersA,
+            body: JSON.stringify({ name: 'Teste' }),
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await fetch(`${base}/projects/${encoded}`, {
+            method: 'DELETE',
+            headers: { Authorization: headersA.Authorization },
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await fetch(`${base}/parts/${encoded}`, {
+            method: 'PUT',
+            headers: headersA,
+            body: JSON.stringify({ name: 'Teste' }),
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await fetch(`${base}/parts/${encoded}`, {
+            method: 'DELETE',
+            headers: { Authorization: headersA.Authorization },
+          })
+        ).status,
+        400,
+      );
+    }
+  } finally {
+    server.close();
+  }
+});
+
 test('API Concorrência e Cliente Por Requisição: requisições simultâneas não vazam contexto nem usam service_role', async () => {
   // Servidor HTTP efêmero simulando Supabase Auth (/auth/v1/user) e PostgREST (/rest/v1/*)
   // para validar o fluxo real sem mocks de createRequestServices.

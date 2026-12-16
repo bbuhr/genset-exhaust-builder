@@ -208,3 +208,179 @@ test('Services Ownership: verifica propriedade em listagens, deletes, partIds cr
     (err: unknown) => err instanceof DomainError && err.statusCode === 403,
   );
 });
+
+test('Services Segurança: defesa em profundidade (sem RLS), validação de projectId e validação de campos na atualização', async () => {
+  const db = new InMemorySupabaseDatabase();
+  const userA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const userB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+  // Clientes SEM simulação de RLS para comprovar que a camada de serviço/repositório
+  // ainda bloqueia atualização/exclusão cruzada de projetos e peças por defesa em profundidade.
+  const svcANoRls = createServices(
+    createRepositories(() => createInMemorySupabaseClient(db).client, { userId: userA }),
+  );
+  const svcBNoRls = createServices(
+    createRepositories(() => createInMemorySupabaseClient(db).client, { userId: userB }),
+  );
+
+  const projA = await svcANoRls.projects.createProject({
+    code: 'DEF-A',
+    name: 'Projeto A Original',
+    client: 'Cliente A',
+  });
+  const projB = await svcBNoRls.projects.createProject({
+    code: 'DEF-B',
+    name: 'Projeto B Original',
+    client: 'Cliente B',
+  });
+
+  const partA = await svcANoRls.parts.createPart(projA.id, {
+    partNumber: 'PA-01',
+    name: 'Peça A Original',
+    quantity: 2,
+    parameters: {
+      category: 'straight',
+      lengthMm: 900,
+      startEnd: { endType: 'plain' },
+      endEnd: { endType: 'plain' },
+    },
+  });
+  const sheetA = await svcANoRls.sheets.createSheet(projA.id, {
+    name: 'Prancha A',
+    partIds: [partA.id],
+    titleBlock: {
+      company: 'A',
+      client: 'CA',
+      project: 'DEF-A',
+      description: 'Desc',
+      author: 'A',
+      reviewer: 'A',
+      date: '2026-12-16',
+      scale: 'AUTO',
+      sheetNumber: '01/01',
+      revision: '00',
+    },
+  });
+  const bomA = await svcANoRls.bom.createBomItem(projA.id, {
+    partId: partA.id,
+    code: 'MAT-A',
+    description: 'Junta A',
+    quantity: 1,
+    unit: 'UN',
+  });
+
+  // Sem RLS: Usuário B não atualiza nem exclui projeto de A
+  await assert.rejects(
+    () => svcBNoRls.projects.updateProject(projA.id, { name: 'Invadido' }),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () => svcBNoRls.projects.deleteProject(projA.id),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+
+  // Sem RLS: Usuário B não atualiza nem exclui peça de A e não gera efeitos colaterais
+  await assert.rejects(
+    () => svcBNoRls.parts.updatePart(partA.id, { name: 'Peça Invadida' }),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+  await assert.rejects(
+    () => svcBNoRls.parts.deletePart(partA.id),
+    (err: unknown) => err instanceof DomainError && err.statusCode === 404,
+  );
+
+  const storedProjA = db.tables.projects.rows.find((r) => Number(r.id) === projA.id);
+  const storedPartA = db.tables.parts.rows.find((r) => Number(r.id) === partA.id);
+  const storedSheetA = db.tables.sheets.rows.find((r) => Number(r.id) === sheetA.id);
+  const storedBomA = db.tables.bom_items.rows.find((r) => Number(r.id) === bomA.id);
+  assert.equal(storedProjA?.name, 'Projeto A Original');
+  assert.equal(storedPartA?.name, 'Peça A Original');
+  assert.deepEqual(storedSheetA?.part_ids_json, [partA.id]);
+  assert.equal(storedBomA?.part_id, partA.id);
+
+  // Validação de campos em updateProject + trim + proteção de user_id/id
+  for (const invalidProjPayload of [
+    { code: '' },
+    { code: '   ' },
+    { name: '' },
+    { name: '   ' },
+    { code: 123 as unknown as string },
+    { name: null as unknown as string },
+  ]) {
+    await assert.rejects(
+      () => svcANoRls.projects.updateProject(projA.id, invalidProjPayload),
+      (err: unknown) => err instanceof DomainError && err.statusCode === 400,
+    );
+  }
+
+  const updatedProjA = await svcANoRls.projects.updateProject(projA.id, {
+    code: '  DEF-A2  ',
+    name: '  Projeto A Editado  ',
+    user_id: userB,
+    userId: userB,
+    id: 9999,
+  } as Record<string, unknown>);
+  assert.equal(updatedProjA.code, 'DEF-A2');
+  assert.equal(updatedProjA.name, 'Projeto A Editado');
+  assert.equal(updatedProjA.id, projA.id);
+  assert.equal(
+    db.tables.projects.rows.find((r) => Number(r.id) === projA.id)?.user_id,
+    userA,
+  );
+
+  // Validação explícita de projectId/project_id e campos editáveis em updatePart
+  for (const badProjectIdPayload of [
+    { projectId: projB.id },
+    { project_id: projB.id },
+    { projectId: projA.id, project_id: projB.id },
+    { projectId: 'abc' },
+    { projectId: null },
+    { projectId: 0 },
+  ]) {
+    await assert.rejects(
+      () => svcANoRls.parts.updatePart(partA.id, badProjectIdPayload),
+      (err: unknown) => err instanceof DomainError && err.statusCode === 400,
+    );
+  }
+
+  for (const badPartFields of [
+    { partNumber: '' },
+    { partNumber: '   ' },
+    { name: '' },
+    { name: '   ' },
+    { quantity: 0 },
+    { quantity: -1 },
+    { quantity: 1.5 },
+    { quantity: Number.NaN },
+    { quantity: 'abc' as unknown as number },
+    { quantity: null as unknown as number },
+  ]) {
+    await assert.rejects(
+      () => svcANoRls.parts.updatePart(partA.id, badPartFields),
+      (err: unknown) => err instanceof DomainError && err.statusCode === 400,
+    );
+  }
+
+  // projectId e project_id iguais ao projeto real são aceitos normalmente; user_id/userId são ignorados
+  const updatedPartA = await svcANoRls.parts.updatePart(partA.id, {
+    projectId: projA.id,
+    project_id: projA.id,
+    user_id: userB,
+    userId: userB,
+    partNumber: '  PA-01-REV  ',
+    name: '  Peça A Editada  ',
+    quantity: 3,
+  });
+  assert.equal(updatedPartA.projectId, projA.id);
+  assert.equal(updatedPartA.partNumber, 'PA-01-REV');
+  assert.equal(updatedPartA.name, 'Peça A Editada');
+  assert.equal(updatedPartA.quantity, 3);
+  assert.equal(
+    db.tables.parts.rows.find((r) => Number(r.id) === partA.id)?.project_id,
+    projA.id,
+  );
+
+  // Exclusão autorizada pelo dono funciona normalmente
+  await svcANoRls.parts.deletePart(partA.id);
+  assert.equal(db.tables.parts.rows.some((r) => Number(r.id) === partA.id), false);
+});
