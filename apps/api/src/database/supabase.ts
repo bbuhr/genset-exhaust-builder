@@ -212,7 +212,7 @@ export function resetSupabaseClient(): void {
   cachedAdminConfigKey = '';
 }
 
-export type HealthCheckStage = 'rest' | 'auth';
+export type HealthCheckStage = 'public_key' | 'admin_key';
 
 export interface SupabaseHealthStatus {
   configured: boolean;
@@ -221,7 +221,9 @@ export interface SupabaseHealthStatus {
   failedCheck?: HealthCheckStage;
 }
 
-export async function checkSupabaseHealth(): Promise<SupabaseHealthStatus> {
+export async function checkSupabaseHealth(
+  options: { timeoutMs?: number } = {},
+): Promise<SupabaseHealthStatus> {
   const status = getSupabaseAuthRuntimeStatus();
   if (!status.configured) {
     return { configured: false, connected: false, errorCode: 'CONFIG_MISSING' };
@@ -230,6 +232,7 @@ export async function checkSupabaseHealth(): Promise<SupabaseHealthStatus> {
   const url = process.env.SUPABASE_URL!.trim().replace(/\/+$/, '');
   const anonKey = getSupabaseAnonKey();
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   try {
     validateSupabaseUrl(url);
@@ -241,14 +244,14 @@ export async function checkSupabaseHealth(): Promise<SupabaseHealthStatus> {
     };
   }
 
-  let restRes: Response;
+  let publicRes: Response;
   try {
-    restRes = await fetch(`${url}/rest/v1/`, {
+    publicRes = await fetch(`${url}/auth/v1/health`, {
       method: 'GET',
       headers: {
         apikey: anonKey,
       },
-      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     const mapped = mapSupabaseError(err);
@@ -256,51 +259,52 @@ export async function checkSupabaseHealth(): Promise<SupabaseHealthStatus> {
       configured: true,
       connected: false,
       errorCode: mapped.code,
-      failedCheck: 'rest',
+      failedCheck: 'public_key',
     };
   }
 
-  const restContentType = restRes.headers.get('content-type') ?? undefined;
+  const publicContentType = publicRes.headers.get('content-type') ?? undefined;
+  await publicRes.body?.cancel().catch(() => undefined);
 
-  if (restRes.status === 401 || restRes.status === 403) {
+  if (publicRes.status === 401 || publicRes.status === 403) {
     return {
       configured: true,
       connected: false,
       errorCode: 'AUTH_INVALID',
-      failedCheck: 'rest',
+      failedCheck: 'public_key',
     };
   }
 
-  if (!restRes.ok) {
+  if (!publicRes.ok) {
     const mapped = mapSupabaseError({
-      status: restRes.status,
-      message: `Supabase REST health HTTP ${restRes.status}`,
+      status: publicRes.status,
+      message: `Supabase Auth health HTTP ${publicRes.status}`,
     });
     return {
       configured: true,
       connected: false,
       errorCode: mapped.code,
-      failedCheck: 'rest',
+      failedCheck: 'public_key',
     };
   }
 
-  if (restContentType && !restContentType.toLowerCase().includes('json')) {
+  if (publicContentType && !publicContentType.toLowerCase().includes('json')) {
     return {
       configured: true,
       connected: false,
       errorCode: 'CONNECTION_ERROR',
-      failedCheck: 'rest',
+      failedCheck: 'public_key',
     };
   }
 
-  let authRes: Response;
+  let adminRes: Response;
   try {
-    authRes = await fetch(`${url}/auth/v1/settings`, {
+    adminRes = await fetch(`${url}/auth/v1/settings`, {
       method: 'GET',
       headers: {
         apikey: serviceRoleKey,
       },
-      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     const mapped = mapSupabaseError(err);
@@ -308,40 +312,41 @@ export async function checkSupabaseHealth(): Promise<SupabaseHealthStatus> {
       configured: true,
       connected: false,
       errorCode: mapped.code,
-      failedCheck: 'auth',
+      failedCheck: 'admin_key',
     };
   }
 
-  const authContentType = authRes.headers.get('content-type') ?? undefined;
+  const adminContentType = adminRes.headers.get('content-type') ?? undefined;
+  await adminRes.body?.cancel().catch(() => undefined);
 
-  if (authRes.status === 401 || authRes.status === 403) {
+  if (adminRes.status === 401 || adminRes.status === 403) {
     return {
       configured: true,
       connected: false,
       errorCode: 'AUTH_INVALID',
-      failedCheck: 'auth',
+      failedCheck: 'admin_key',
     };
   }
 
-  if (!authRes.ok) {
+  if (!adminRes.ok) {
     const mapped = mapSupabaseError({
-      status: authRes.status,
-      message: `Supabase Auth health HTTP ${authRes.status}`,
+      status: adminRes.status,
+      message: `Supabase Auth settings HTTP ${adminRes.status}`,
     });
     return {
       configured: true,
       connected: false,
       errorCode: mapped.code,
-      failedCheck: 'auth',
+      failedCheck: 'admin_key',
     };
   }
 
-  if (authContentType && !authContentType.toLowerCase().includes('json')) {
+  if (adminContentType && !adminContentType.toLowerCase().includes('json')) {
     return {
       configured: true,
       connected: false,
       errorCode: 'CONNECTION_ERROR',
-      failedCheck: 'auth',
+      failedCheck: 'admin_key',
     };
   }
 

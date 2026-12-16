@@ -89,7 +89,7 @@ function resolveControlledHealthFailedCheck(dbHealth: {
   if (dbHealth.connected) {
     return undefined;
   }
-  if (dbHealth.failedCheck === 'rest' || dbHealth.failedCheck === 'auth') {
+  if (dbHealth.failedCheck === 'public_key' || dbHealth.failedCheck === 'admin_key') {
     return dbHealth.failedCheck;
   }
   return undefined;

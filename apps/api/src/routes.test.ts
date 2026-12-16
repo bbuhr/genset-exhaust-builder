@@ -8,7 +8,7 @@ import {
   type AuthenticatedUser,
 } from './app.ts';
 import { PersistenceError } from './database/errors.ts';
-import { resetSupabaseClient } from './database/supabase.ts';
+import { checkSupabaseHealth, resetSupabaseClient } from './database/supabase.ts';
 import { ensureInitialSeedData } from './services/seed.service.ts';
 import {
   createInMemorySupabaseClient,
@@ -923,66 +923,127 @@ test('API CORS: política restritiva (origem autorizada, não autorizada, ausên
   }
 });
 
-test('API /health: identifica failedCheck (rest vs auth) em falhas de autenticação e conexão sem vazar credenciais', async () => {
+test('API /health: valida sb_publishable_ em /auth/v1/health e sb_secret_/service_role em /auth/v1/settings com failedCheck (public_key vs admin_key)', async () => {
   const prevUrl = process.env.SUPABASE_URL;
   const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const prevAnon = process.env.SUPABASE_ANON_KEY;
   const prevPub = process.env.SUPABASE_PUBLISHABLE_KEY;
 
-  let mode:
+  const VALID_PUBLISHABLE = 'sb_publishable_test_public_key_001';
+  const VALID_SECRET = 'sb_secret_test_admin_key_002';
+  const VALID_LEGACY_ANON = 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig';
+  const VALID_LEGACY_SERVICE = 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig';
+
+  type ProbeMode =
     | 'ok'
-    | 'rest_down'
-    | 'rest_401'
-    | 'rest_403'
-    | 'auth_401'
-    | 'auth_403'
-    | 'auth_down'
-    | 'auth_html'
-    | 'auth_socket_drop'
-    | 'bad_html' = 'ok';
-  const probedPaths: string[] = [];
+    | 'public_401'
+    | 'public_403'
+    | 'public_down'
+    | 'public_html'
+    | 'public_socket_drop'
+    | 'public_timeout'
+    | 'admin_401'
+    | 'admin_403'
+    | 'admin_down'
+    | 'admin_html'
+    | 'admin_socket_drop'
+    | 'admin_timeout';
+
+  let mode: ProbeMode = 'ok';
+  const probedRequests: Array<{
+    path: string;
+    apikey?: string;
+    authorization?: string;
+  }> = [];
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
   const mockSupabaseServer = http.createServer((req, res) => {
     const reqUrl = req.url ?? '';
-    probedPaths.push(reqUrl);
+    const apikey = typeof req.headers.apikey === 'string' ? req.headers.apikey : undefined;
+    const authorization =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    probedRequests.push({ path: reqUrl, apikey, authorization });
 
+    // O endpoint /rest/v1/ NÃO aceita sb_publishable_ no Supabase e NÃO deve ser usado em /health
     if (reqUrl === '/rest/v1/' || reqUrl === '/rest/v1') {
-      if (mode === 'rest_401' || mode === 'rest_403') {
-        res.writeHead(mode === 'rest_403' ? 403 : 401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ message: 'Invalid anon key sb_secret_leak' }));
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'Forbidden: publishable key cannot access OpenAPI root' }));
+      return;
+    }
+
+    if (reqUrl === '/auth/v1/health') {
+      if (mode === 'public_timeout') {
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ name: 'GoTrue' }));
+          }
+        }, 500);
+        pendingTimers.add(timer);
+        res.on('close', () => {
+          clearTimeout(timer);
+          pendingTimers.delete(timer);
+        });
         return;
       }
-      if (mode === 'rest_down') {
+      if (mode === 'public_socket_drop') {
+        req.socket.destroy();
+        return;
+      }
+      const isAllowedPublicKey = apikey === VALID_PUBLISHABLE || apikey === VALID_LEGACY_ANON;
+      if (mode === 'public_401' || mode === 'public_403' || !isAllowedPublicKey) {
+        res.writeHead(mode === 'public_403' ? 403 : 401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Invalid publishable API key sb_secret_leak' }));
+        return;
+      }
+      if (mode === 'public_down') {
         res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ message: 'Database unavailable' }));
+        res.end(JSON.stringify({ message: 'Auth health unavailable' }));
         return;
       }
-      if (mode === 'bad_html') {
+      if (mode === 'public_html') {
         res.writeHead(200, { 'Content-Type': 'text/html' });
         res.end('<html>proxy error</html>');
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/openapi+json' });
-      res.end(JSON.stringify({ openapi: '3.0.0' }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: 'v2.170.0', name: 'GoTrue', description: 'GoTrue API' }));
       return;
     }
 
     if (reqUrl === '/auth/v1/settings') {
-      if (mode === 'auth_socket_drop') {
+      if (mode === 'admin_timeout') {
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ disable_signup: false }));
+          }
+        }, 500);
+        pendingTimers.add(timer);
+        res.on('close', () => {
+          clearTimeout(timer);
+          pendingTimers.delete(timer);
+        });
+        return;
+      }
+      if (mode === 'admin_socket_drop') {
         req.socket.destroy();
         return;
       }
-      if (mode === 'auth_401' || mode === 'auth_403' || req.headers.apikey !== 'valid-service-role-key') {
-        res.writeHead(mode === 'auth_403' ? 403 : 401, { 'Content-Type': 'application/json' });
+      const isAllowedAdminKey = apikey === VALID_SECRET || apikey === VALID_LEGACY_SERVICE;
+      if (mode === 'admin_401' || mode === 'admin_403' || !isAllowedAdminKey) {
+        res.writeHead(mode === 'admin_403' ? 403 : 401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ message: 'Invalid API key' }));
         return;
       }
-      if (mode === 'auth_down') {
+      if (mode === 'admin_down') {
         res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ message: 'Auth service unavailable' }));
+        res.end(JSON.stringify({ message: 'Auth settings unavailable' }));
         return;
       }
-      if (mode === 'auth_html') {
+      if (mode === 'admin_html') {
         res.writeHead(200, { 'Content-Type': 'text/html' });
         res.end('<html>auth proxy error</html>');
         return;
@@ -1007,22 +1068,32 @@ test('API /health: identifica failedCheck (rest vs auth) em falhas de autentica�
   assert.ok(apiAddr && typeof apiAddr === 'object');
   const base = `http://127.0.0.1:${apiAddr.port}/api`;
 
+  const timeoutApp = createApiApp({
+    mountRoot: false,
+    healthCheck: () => checkSupabaseHealth({ timeoutMs: 30 }),
+  });
+  const timeoutServer = timeoutApp.listen(0);
+  const timeoutAddr = timeoutServer.address();
+  assert.ok(timeoutAddr && typeof timeoutAddr === 'object');
+  const timeoutBase = `http://127.0.0.1:${timeoutAddr.port}/api`;
+
   const assertNoSensitiveLeak = (rawText: string) => {
     assert.ok(!rawText.includes('127.0.0.1'));
-    assert.ok(!rawText.includes('valid-anon-key'));
-    assert.ok(!rawText.includes('valid-service-role-key'));
-    assert.ok(!rawText.includes('sb_secret'));
+    assert.ok(!rawText.includes('sb_publishable_'));
+    assert.ok(!rawText.includes('sb_secret_'));
+    assert.ok(!rawText.includes('eyJ'));
     assert.ok(!rawText.includes('Bearer'));
     assert.ok(!rawText.includes('Invalid API key'));
-    assert.ok(!rawText.includes('Database unavailable'));
-    assert.ok(!rawText.includes('Auth service unavailable'));
+    assert.ok(!rawText.includes('Invalid publishable'));
+    assert.ok(!rawText.includes('Auth health unavailable'));
+    assert.ok(!rawText.includes('Auth settings unavailable'));
     assert.ok(!rawText.includes('SELECT'));
     assert.ok(!rawText.includes('Error:'));
     assert.ok(!rawText.includes('apikey'));
   };
 
   try {
-    // 1. Configuração ausente -> CONFIG_MISSING sem failedCheck
+    // 1. Configuração ausente (todas ou parciais) -> CONFIG_MISSING sem failedCheck
     delete process.env.SUPABASE_URL;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     delete process.env.SUPABASE_ANON_KEY;
@@ -1042,8 +1113,8 @@ test('API /health: identifica failedCheck (rest vs auth) em falhas de autentica�
 
     // 2. SUPABASE_URL inválida mesmo com variáveis preenchidas -> CONFIG_MISSING sem failedCheck
     process.env.SUPABASE_URL = 'not-a-valid-url';
-    process.env.SUPABASE_ANON_KEY = 'valid-anon-key';
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'valid-service-role-key';
+    process.env.SUPABASE_ANON_KEY = VALID_PUBLISHABLE;
+    process.env.SUPABASE_SERVICE_ROLE_KEY = VALID_SECRET;
     resetSupabaseClient();
 
     const invalidUrlRes = await fetch(`${base}/health`);
@@ -1057,25 +1128,66 @@ test('API /health: identifica failedCheck (rest vs auth) em falhas de autentica�
     });
     assert.equal('failedCheck' in invalidUrlBody.database, false);
 
-    // 3. Ambas as verificações funcionando -> sem errorCode e sem failedCheck
+    // 3. Sucesso completo com novas chaves sb_publishable_ e sb_secret_
     process.env.SUPABASE_URL = `http://127.0.0.1:${sbAddr.port}`;
+    process.env.SUPABASE_ANON_KEY = VALID_PUBLISHABLE;
+    process.env.SUPABASE_SERVICE_ROLE_KEY = VALID_SECRET;
+    delete process.env.SUPABASE_PUBLISHABLE_KEY;
     resetSupabaseClient();
+    probedRequests.length = 0;
 
     mode = 'ok';
     const okRes = await fetch(`${base}/health`);
     assert.equal(okRes.status, 200);
-    const okBody = (await okRes.json()) as { database: Record<string, unknown> };
+    const okText = await okRes.text();
+    assertNoSensitiveLeak(okText);
+    const okBody = JSON.parse(okText) as { database: Record<string, unknown> };
     assert.deepEqual(okBody, {
       status: 'ok',
       database: { provider: 'supabase', configured: true, connected: true },
     });
     assert.equal('errorCode' in okBody.database, false);
     assert.equal('failedCheck' in okBody.database, false);
-    assert.ok(!probedPaths.some((p) => p.includes('app_settings')));
 
-    // 4. Falha de autenticação na REST (401 e 403) -> AUTH_INVALID + failedCheck="rest"
-    for (const restMode of ['rest_401', 'rest_403'] as const) {
-      mode = restMode;
+    // Confirma endpoints, cabeçalhos e ausência de Authorization na etapa public_key e de chamadas a /rest/v1/
+    assert.deepEqual(
+      probedRequests.map((r) => r.path),
+      ['/auth/v1/health', '/auth/v1/settings'],
+    );
+    assert.equal(probedRequests[0]?.apikey, VALID_PUBLISHABLE);
+    assert.equal(probedRequests[0]?.authorization, undefined);
+    assert.equal(probedRequests[1]?.apikey, VALID_SECRET);
+    assert.ok(!probedRequests.some((r) => r.path.startsWith('/rest/v1')));
+    assert.ok(!probedRequests.some((r) => r.path.includes('app_settings')));
+
+    // 4. Compatibilidade também via SUPABASE_PUBLISHABLE_KEY + chave service_role legada (JWT)
+    delete process.env.SUPABASE_ANON_KEY;
+    process.env.SUPABASE_PUBLISHABLE_KEY = VALID_PUBLISHABLE;
+    process.env.SUPABASE_SERVICE_ROLE_KEY = VALID_LEGACY_SERVICE;
+    resetSupabaseClient();
+    probedRequests.length = 0;
+
+    const legacyComboRes = await fetch(`${base}/health`);
+    assert.equal(legacyComboRes.status, 200);
+    assert.deepEqual(await legacyComboRes.json(), {
+      status: 'ok',
+      database: { provider: 'supabase', configured: true, connected: true },
+    });
+    assert.equal(probedRequests[0]?.path, '/auth/v1/health');
+    assert.equal(probedRequests[0]?.apikey, VALID_PUBLISHABLE);
+    assert.equal(probedRequests[0]?.authorization, undefined);
+    assert.equal(probedRequests[1]?.path, '/auth/v1/settings');
+    assert.equal(probedRequests[1]?.apikey, VALID_LEGACY_SERVICE);
+
+    // Restaura par sb_publishable_ + sb_secret_ para os cenários de falha
+    process.env.SUPABASE_ANON_KEY = VALID_PUBLISHABLE;
+    delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    process.env.SUPABASE_SERVICE_ROLE_KEY = VALID_SECRET;
+    resetSupabaseClient();
+
+    // 5. Chave publicável inválida (401 e 403 em /auth/v1/health) -> AUTH_INVALID + failedCheck="public_key"
+    for (const pubMode of ['public_401', 'public_403'] as const) {
+      mode = pubMode;
       const res = await fetch(`${base}/health`);
       assert.equal(res.status, 200);
       const text = await res.text();
@@ -1087,14 +1199,32 @@ test('API /health: identifica failedCheck (rest vs auth) em falhas de autentica�
           configured: true,
           connected: false,
           errorCode: 'AUTH_INVALID',
-          failedCheck: 'rest',
+          failedCheck: 'public_key',
         },
       });
     }
 
-    // 5. Falha de autenticação no Auth (401 e 403) -> AUTH_INVALID + failedCheck="auth"
-    for (const authMode of ['auth_401', 'auth_403'] as const) {
-      mode = authMode;
+    mode = 'ok';
+    process.env.SUPABASE_ANON_KEY = 'sb_publishable_invalid_rejected';
+    const invalidPubKeyRes = await fetch(`${base}/health`);
+    assert.equal(invalidPubKeyRes.status, 200);
+    const invalidPubKeyText = await invalidPubKeyRes.text();
+    assertNoSensitiveLeak(invalidPubKeyText);
+    assert.deepEqual(JSON.parse(invalidPubKeyText), {
+      status: 'ok',
+      database: {
+        provider: 'supabase',
+        configured: true,
+        connected: false,
+        errorCode: 'AUTH_INVALID',
+        failedCheck: 'public_key',
+      },
+    });
+    process.env.SUPABASE_ANON_KEY = VALID_PUBLISHABLE;
+
+    // 6. Chave administrativa inválida (401 e 403 em /auth/v1/settings) -> AUTH_INVALID + failedCheck="admin_key"
+    for (const adminMode of ['admin_401', 'admin_403'] as const) {
+      mode = adminMode;
       const res = await fetch(`${base}/health`);
       assert.equal(res.status, 200);
       const text = await res.text();
@@ -1106,14 +1236,32 @@ test('API /health: identifica failedCheck (rest vs auth) em falhas de autentica�
           configured: true,
           connected: false,
           errorCode: 'AUTH_INVALID',
-          failedCheck: 'auth',
+          failedCheck: 'admin_key',
         },
       });
     }
 
-    // 6. Falha de conexão Auth (503, HTML inesperado e erro de rede/socket) -> CONNECTION_ERROR + failedCheck="auth"
-    for (const authConnMode of ['auth_down', 'auth_html', 'auth_socket_drop'] as const) {
-      mode = authConnMode;
+    mode = 'ok';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_invalid_rejected';
+    const invalidAdminKeyRes = await fetch(`${base}/health`);
+    assert.equal(invalidAdminKeyRes.status, 200);
+    const invalidAdminKeyText = await invalidAdminKeyRes.text();
+    assertNoSensitiveLeak(invalidAdminKeyText);
+    assert.deepEqual(JSON.parse(invalidAdminKeyText), {
+      status: 'ok',
+      database: {
+        provider: 'supabase',
+        configured: true,
+        connected: false,
+        errorCode: 'AUTH_INVALID',
+        failedCheck: 'admin_key',
+      },
+    });
+    process.env.SUPABASE_SERVICE_ROLE_KEY = VALID_SECRET;
+
+    // 7. Falha de conexão na etapa admin_key (503, HTML inesperado e socket drop) -> CONNECTION_ERROR + failedCheck="admin_key"
+    for (const adminConnMode of ['admin_down', 'admin_html', 'admin_socket_drop'] as const) {
+      mode = adminConnMode;
       const res = await fetch(`${base}/health`);
       assert.equal(res.status, 200);
       const text = await res.text();
@@ -1125,14 +1273,47 @@ test('API /health: identifica failedCheck (rest vs auth) em falhas de autentica�
           configured: true,
           connected: false,
           errorCode: 'CONNECTION_ERROR',
-          failedCheck: 'auth',
+          failedCheck: 'admin_key',
         },
       });
     }
 
-    // 7. Falha de conexão REST (503, HTML inesperado e porta fechada / rede inacessível) -> CONNECTION_ERROR + failedCheck="rest"
-    for (const restConnMode of ['rest_down', 'bad_html'] as const) {
-      mode = restConnMode;
+    // 8. Timeout em cada etapa -> TIMEOUT + failedCheck correspondente
+    mode = 'public_timeout';
+    const pubTimeoutRes = await fetch(`${timeoutBase}/health`);
+    assert.equal(pubTimeoutRes.status, 200);
+    const pubTimeoutText = await pubTimeoutRes.text();
+    assertNoSensitiveLeak(pubTimeoutText);
+    assert.deepEqual(JSON.parse(pubTimeoutText), {
+      status: 'ok',
+      database: {
+        provider: 'supabase',
+        configured: true,
+        connected: false,
+        errorCode: 'TIMEOUT',
+        failedCheck: 'public_key',
+      },
+    });
+
+    mode = 'admin_timeout';
+    const adminTimeoutRes = await fetch(`${timeoutBase}/health`);
+    assert.equal(adminTimeoutRes.status, 200);
+    const adminTimeoutText = await adminTimeoutRes.text();
+    assertNoSensitiveLeak(adminTimeoutText);
+    assert.deepEqual(JSON.parse(adminTimeoutText), {
+      status: 'ok',
+      database: {
+        provider: 'supabase',
+        configured: true,
+        connected: false,
+        errorCode: 'TIMEOUT',
+        failedCheck: 'admin_key',
+      },
+    });
+
+    // 9. Falha de conexão na etapa public_key (503, HTML inesperado, socket drop e porta fechada) -> CONNECTION_ERROR + failedCheck="public_key"
+    for (const pubConnMode of ['public_down', 'public_html', 'public_socket_drop'] as const) {
+      mode = pubConnMode;
       const res = await fetch(`${base}/health`);
       assert.equal(res.status, 200);
       const text = await res.text();
@@ -1144,7 +1325,7 @@ test('API /health: identifica failedCheck (rest vs auth) em falhas de autentica�
           configured: true,
           connected: false,
           errorCode: 'CONNECTION_ERROR',
-          failedCheck: 'rest',
+          failedCheck: 'public_key',
         },
       });
     }
@@ -1161,11 +1342,16 @@ test('API /health: identifica failedCheck (rest vs auth) em falhas de autentica�
         configured: true,
         connected: false,
         errorCode: 'CONNECTION_ERROR',
-        failedCheck: 'rest',
+        failedCheck: 'public_key',
       },
     });
   } finally {
+    for (const timer of pendingTimers) {
+      clearTimeout(timer);
+    }
+    pendingTimers.clear();
     apiServer.close();
+    timeoutServer.close();
     if (mockSupabaseServer.listening) {
       mockSupabaseServer.close();
     }
@@ -1188,7 +1374,7 @@ test('API /health: omite errorCode e failedCheck quando connected=true e sanitiz
       configured: true,
       connected: true,
       errorCode: 'SHOULD_NEVER_APPEAR',
-      failedCheck: 'auth',
+      failedCheck: 'admin_key',
     }),
   });
   const s1 = connectedWithExtraApp.listen(0);
@@ -1201,7 +1387,7 @@ test('API /health: omite errorCode e failedCheck quando connected=true e sanitiz
       configured: true,
       connected: false,
       errorCode: 'https://secret.supabase.co eyJhbGciOiJIUzI1NiJ9',
-      failedCheck: 'unexpected_stage_with_secret_key',
+      failedCheck: 'rest',
     }),
   });
   const s2 = rawLeakApp.listen(0);
@@ -1224,7 +1410,7 @@ test('API /health: omite errorCode e failedCheck quando connected=true e sanitiz
     const t2 = await r2.text();
     assert.ok(!t2.includes('secret.supabase.co'));
     assert.ok(!t2.includes('eyJ'));
-    assert.ok(!t2.includes('unexpected_stage'));
+    assert.ok(!t2.includes('rest'));
     const b2 = JSON.parse(t2) as { database: Record<string, unknown> };
     assert.deepEqual(b2, {
       status: 'ok',
